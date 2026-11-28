@@ -23,6 +23,8 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
   use parameters_C, only : tore
   use common_arrays_C, only: coord, nat, q, p, hblist, dxyz, cell_ijk
   use mozyme_section_timers, only : mozyme_section_timer_begin, mozyme_section_timer_end
+  use hb_smooth_C, only : hbs_on, hbs_bonds_enabled, hbs_covrad, hbs_n, hbs_size, hbs_list, hbs_nra, hbs_nrb, &
+    hbs_nmarg, hbs_marg, hbs_cand, hbs_weight
 #ifdef GPU
   use iso_c_binding, only : c_int, c_double
   use chanel_C, only : iw
@@ -34,8 +36,9 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
 !
 ! Local variables
 !
-  integer :: i, j, k, l, D, H, A, nd_list, d_list(20), d_l(20), i_cell, ii, iii, kkkk, &
-    nrpairs, max_h_bonds, icalcn = -1
+  integer :: i, j, k, l, D, H, A, nd_list, d_list(40), d_l(20), i_cell, ii, iii, kkkk, &
+    nrpairs, max_h_bonds, icalcn = -1, last_cand
+  double precision :: w_e, e_cand
   logical :: n_h_bonds, first = .true., smooth_hb
   integer, allocatable :: nrbondsa(:), nrbondsb(:)
   double precision :: EC, ER, vector(numat), sum, sum1, delta = 1.d-5, covrad(94), hb_timer
@@ -108,12 +111,19 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
   hblist(:,:) = 0
   nrpairs = 0
   hb_smooth = (Index (keywrd, " HB-SMOOTH") /= 0)
+!  HB-SMOOTH also switches the bonds the correction takes from the distances (hb_smooth_C)
+  hbs_on = hb_smooth .and. (method_pm6_dh_plus .or. method_PM7) .and. id == 0 .and. hbs_bonds_enabled()
+  hbs_covrad = covrad
   if (method_pm6_dh_plus .or. method_PM7) then
     call mozyme_section_timer_begin('hbonds_find_pairs', hb_timer)
     call all_h_bonds(hblist(1,1), hblist(1,9), hblist(1,5), max_h_bonds, nrpairs, covrad)
     call mozyme_section_timer_end('hbonds_find_pairs', hb_timer)
     call mozyme_section_timer_begin('hbonds_setup_dh_plus', hb_timer)
-    call setup_DH_Plus(nrpairs, nrbondsa, nrbondsb, n_h_bonds, covrad)
+    if (hbs_on) then
+      call hbs_expand(nrpairs, covrad)
+    else
+      call setup_DH_Plus(nrpairs, nrbondsa, nrbondsb, n_h_bonds, covrad)
+    end if
     call mozyme_section_timer_end('hbonds_setup_dh_plus', hb_timer)
   else
     call all_h_bonds(hblist(1,1), hblist(1,2), hblist(1,3), max_h_bonds, nrpairs, covrad)
@@ -128,7 +138,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
   !  keeps the CPU result.
   !
   gpu_done = .false.
-  if ((method_pm6_dh_plus .or. method_pm7) .and. id == 0 .and. .not. prt .and. &
+  if ((method_pm6_dh_plus .or. method_pm7) .and. id == 0 .and. .not. prt .and. .not. hbs_on .and. &
       nrpairs > 0 .and. mozyme_gpu_disp_enabled()) then
     gpu_check = mozyme_gpu_disp_check_enabled()
     allocate(nat_c(numat))
@@ -193,6 +203,57 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
 
   N_Hbonds = 0
   E_hb = 0.d0
+  if (hbs_on) then
+!
+!  HB-SMOOTH entries (hbs_expand): energy weighted by hbs_weight; the gradient by forward differences of the
+!  weighted energy, over the atoms of the entry and of its decisions
+!
+    last_cand = 0
+    e_cand = 0.d0
+    do ii = 1, hbs_n
+      if (hbs_cand(ii) /= last_cand) then
+        if (e_cand < -1.d0) N_Hbonds = N_Hbonds + 1
+        last_cand = hbs_cand(ii)
+        e_cand = 0.d0
+      end if
+      w_e = hbs_weight(ii, 1.4d0)
+      if (w_e == 0.d0) cycle
+      H = hbs_list(ii, 9)
+      sum = w_e*EH_plus_blend(ii, hbs_list, hbs_size, hbs_nra, hbs_nrb)
+      E_hb = E_hb + sum
+      e_cand = e_cand + sum
+      if (prt) call prt_hbonds(hbs_list(ii, 5), H, hbs_list(ii, 1), sum)
+      if (.not. l_grad .or. sum == 0.d0) cycle
+      nd_list = 0
+      do i = 1, 9 + 2*hbs_nmarg(ii)
+        if (i <= 9) then
+          j = hbs_list(ii, i)
+        else
+          j = hbs_marg(1 + mod(i - 10, 2), 1 + (i - 10)/2, ii)
+        end if
+        if (j <= 0) cycle
+        do l = 1, nd_list
+          if (d_list(l) == j) exit
+        end do
+        if (l > nd_list) then
+          nd_list = nd_list + 1
+          d_list(nd_list) = j
+        end if
+      end do
+      do j = 1, nd_list
+        k = d_list(j)
+        if (.not. connected(H, k, 8.d0**2)) cycle
+        do i = 1, 3
+          coord(i,k) = coord(i,k) + delta
+          sum1 = hbs_weight(ii, 1.4d0)*EH_plus_blend(ii, hbs_list, hbs_size, hbs_nra, hbs_nrb)
+          dxyz((k - 1)*3 + i) = dxyz((k - 1)*3 + i) + (sum1 - sum)/delta
+          coord(i,k) = coord(i,k) - delta
+        end do
+      end do
+    end do
+    if (e_cand < -1.d0) N_Hbonds = N_Hbonds + 1
+    nrpairs = 0
+  end if
   smooth_hb = .not. (method_pm6_dh_plus .or. method_pm7) .and. &
     (method_pm6_d3h4 .or. method_pm6_d3h4x .or. method_pm6_org)
   do ii = 1, nrpairs
@@ -294,6 +355,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
   use molkst_C, only : numat, id
   use common_arrays_C, only: hblist
   use hbond_neighbours_C, only : hb_nbr_ready, hb_nbr_rcut, hb_nbr_start, hb_nbr_list
+  use hb_smooth_C, only : hb_bonded
   implicit none
   integer :: nrpairs, nrbondsa(nrpairs), nrbondsb(nrpairs)
   logical :: l_h_bonds
@@ -302,7 +364,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
 !   Local variables
 !
   integer :: i, j, i1, k, l, m, m0, m1, bondlist(10,3), nrbondsc, cur_atom
-  double precision :: xa_dist, xb_dist, xh_dist, xc_dist, sum, sum1, old_dist
+  double precision :: xh_dist, sum, sum1, old_dist
   double precision, external :: distance, bonding
   logical :: hbs1_ok, hbs2_ok, use_nbr
 !
@@ -338,8 +400,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
     call nbr_range(hblist(i, 1), m0, m1)
     do m = m0, m1
       j = nbr_atom(m)
-      xa_dist = distance(j, hblist(i, 1))
-      if (xa_dist < bonding(j, hblist(i, 1), covrad) .and. hblist(i, 1) /= j) then
+      if (hblist(i, 1) /= j .and. hb_bonded(j, hblist(i, 1), covrad)) then
 !
 !  Atom j is covalently bonded to atom hblist(i,1) (either the H bond donor or accepter)
 !
@@ -369,8 +430,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
     call nbr_range(hblist(i, 5), m0, m1)
     do m = m0, m1
       j = nbr_atom(m)
-      xb_dist = distance(j, hblist(i, 5))
-      if (xb_dist < bonding(j, hblist(i, 5), covrad) .and. hblist(i, 5) /= j) then
+      if (hblist(i, 5) /= j .and. hb_bonded(j, hblist(i, 5), covrad)) then
 !
 !  Atom j is covalently bonded to atom hblist(i,5) (either the H bond donor or accepter)
 !
@@ -455,7 +515,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
           hblist(i, 3) = bondlist(k, 1)
         end if
       end do
-      if (distance(hblist(i, 1), hblist(i, 9)) < bonding(hblist(i, 1), hblist(i, 9), covrad)) then ! not needed
+      if (hb_bonded(hblist(i, 1), hblist(i, 9), covrad)) then ! not needed
           hblist(i, 4) = hblist(i, 9)
       else
           hblist(i, 4) = hblist(i, 1)
@@ -467,8 +527,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
       call nbr_range(hblist(i, 2), m0, m1)
       do m = m0, m1
         k = nbr_atom(m)
-        xc_dist = distance(k, hblist(i, 2))
-        if (xc_dist < bonding(k, hblist(i, 2), covrad) .and. hblist(i, 2) /= k) then
+        if (hblist(i, 2) /= k .and. hb_bonded(k, hblist(i, 2), covrad)) then
           nrbondsc = nrbondsc + 1
           bondlist(nrbondsc, 3) = k
         end if
@@ -481,13 +540,13 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
           hblist(i, 3) = bondlist(k, 3)
         end if
       end do
-      if (distance(hblist(i, 1), hblist(i, 9)) < bonding(hblist(i, 1), hblist(i, 9), covrad)) then ! not needed
+      if (hb_bonded(hblist(i, 1), hblist(i, 9), covrad)) then ! not needed
           hblist(i, 4) = hblist(i, 9)
       else
           hblist(i, 4) = hblist(i, 1)
       end if
     else if (nrbondsa(i) == 0) then
-      if (distance(hblist(i, 1), hblist(i, 9)) < bonding(hblist(i, 1), hblist(i, 9), covrad)) then ! not needed
+      if (hb_bonded(hblist(i, 1), hblist(i, 9), covrad)) then ! not needed
         hblist(i, 2) = hblist(i, 9)
         hblist(i, 3) = hblist(i, 9)
         hblist(i, 4) = hblist(i, 9)
@@ -540,7 +599,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
           hblist(i, 7) = bondlist(k, 2)
         end if
       end do
-      if (distance(hblist(i, 5), hblist(i, 9)) < bonding(hblist(i, 5), hblist(i, 9), covrad)) then ! not needed
+      if (hb_bonded(hblist(i, 5), hblist(i, 9), covrad)) then ! not needed
           hblist(i, 8) = hblist(i, 9)
       else
           hblist(i, 8) = hblist(i, 5)
@@ -557,8 +616,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
 !
       !   select case (nat(k))
       !   case (1, 7, 8)
-          xc_dist = distance(k, hblist(i, 6))
-          if (xc_dist < bonding(k, hblist(i, 6), covrad) .and. hblist(i, 6) /= k) then
+          if (hblist(i, 6) /= k .and. hb_bonded(k, hblist(i, 6), covrad)) then
             nrbondsc = nrbondsc + 1
             bondlist(nrbondsc, 3) = k
           end if
@@ -572,13 +630,13 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
           hblist(i, 7) = bondlist(k, 3)
         end if
       end do
-      if (distance(hblist(i, 5), hblist(i, 9)) < bonding(hblist(i, 5), hblist(i, 9), covrad)) then ! not needed
+      if (hb_bonded(hblist(i, 5), hblist(i, 9), covrad)) then ! not needed
           hblist(i, 8) = hblist(i, 9)
       else
           hblist(i, 8) = hblist(i, 5)
       end if
     else if (nrbondsb(i) == 0) then
-      if (distance(hblist(i, 5), hblist(i, 9)) < bonding(hblist(i, 5), hblist(i, 9), covrad)) then ! not needed
+      if (hb_bonded(hblist(i, 5), hblist(i, 9), covrad)) then ! not needed
           hblist(i, 6) = hblist(i, 9)
           hblist(i, 7) = hblist(i, 9)
           hblist(i, 8) = hblist(i, 9)
@@ -650,3 +708,44 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
       end if
     end function nbr_atom
 end subroutine setup_DH_Plus
+  subroutine hbs_expand(nrpairs, covrad)
+!
+!  HB-SMOOTH (hb_smooth_C): each candidate X-H...Y of all_h_bonds is set up by setup_DH_Plus once for every
+!  combination of the bonded pairs within hbs_width of their cut-off that it meets (hb_bonded records them
+!  as bonded the first time; then the last bonded one is turned to not bonded and the later ones forgotten,
+!  until none is bonded: all the branches of the decisions), giving the entries hbs_list.
+!
+  use common_arrays_C, only: hblist
+  use hb_smooth_C, only : hbs_nm, hbs_mc, hbs_n, hbs_store
+  implicit none
+  integer, intent(in) :: nrpairs
+  double precision, intent(in) :: covrad(94)
+  integer :: c, p, nra(1), nrb(1)
+  integer, allocatable :: cand(:,:)
+  logical :: ok
+  allocate (cand(3, max(1, nrpairs)))
+  do c = 1, nrpairs
+    cand(:, c) = (/hblist(c, 1), hblist(c, 9), hblist(c, 5)/)
+  end do
+  hbs_n = 0
+  do c = 1, nrpairs
+    hbs_nm = 0
+    do
+      hblist(1, :) = 0
+      hblist(1, 1) = cand(1, c)
+      hblist(1, 9) = cand(2, c)
+      hblist(1, 5) = cand(3, c)
+      ok = .true.
+      call setup_DH_Plus(1, nra, nrb, ok, covrad)
+      call hbs_store(hblist(1, :), nra(1), nrb(1), c)
+      p = hbs_nm
+      do while (p >= 1)
+        if (hbs_mc(p)) exit
+        p = p - 1
+      end do
+      if (p == 0) exit
+      hbs_mc(p) = .false.
+      hbs_nm = p
+    end do
+  end do
+  end subroutine hbs_expand

@@ -14,11 +14,14 @@
 ! limitations under the License.
 
 double precision function PM6_DH_Dispersion(l_grad)
-  use molkst_C, only : numat, E_disp, id, method_PM7
-  use common_arrays_C, only: coord, dxyz, nat, nbonds
+  use molkst_C, only : numat, E_disp, id, method_PM7, keywrd, pdb_label
+  use common_arrays_C, only: coord, dxyz, nat, nbonds, txtatm
   use chanel_C, only : iw
   use mozyme_section_timers, only : mozyme_section_timer_begin, mozyme_section_timer_end
   use mozyme_gpu_gradient, only : mozyme_gpu_disp_enabled, mozyme_gpu_disp_check_enabled
+  use hb_smooth_C, only : disp_smooth, disp_wsp3, hbs_switch, hbs_dswitch, hbs_bonds_enabled
+  use atomradii_C, only : radius, atom_radius_covalent
+  use mozyme_C, only : tyres
 #ifdef GPU
   use iso_c_binding, only : c_int, c_double
 #endif
@@ -27,6 +30,7 @@ double precision function PM6_DH_Dispersion(l_grad)
   double precision, external :: PM6_DH_Disp
   double precision :: sum, sum1, sum2, delta = 1.d-5
   integer :: i, k
+  double precision, allocatable :: dwdcn(:), rad(:)
 #ifdef GPU
   interface
     function mopac_cuda_dh_dispersion(numat_c, nat_c, nbonds_c, coord_c, pm7_c, lgrad_c, e_c, dxyz_c, ms_c) &
@@ -45,10 +49,17 @@ double precision function PM6_DH_Dispersion(l_grad)
   double precision, allocatable :: dxyz_ref(:)
   double precision :: timer, gmax, e_ref
   logical :: check
+#endif
+!
+!  HB-SMOOTH (hb_smooth_C): the carbon types from the current geometry, switched (sp3_weights)
+!
+  disp_smooth = id == 0 .and. index(keywrd, " HB-SMOOTH") /= 0 .and. hbs_bonds_enabled()
+  if (disp_smooth) call sp3_weights()
+#ifdef GPU
   !
   !  GPU path (non-periodic): energy and analytic gradient on the device.
   !
-  if (id == 0 .and. mozyme_gpu_disp_enabled()) then
+  if (id == 0 .and. .not. disp_smooth .and. mozyme_gpu_disp_enabled()) then
     check = mozyme_gpu_disp_check_enabled()
     allocate(nat_c(numat), nbonds_c(numat))
     nat_c = int(nat(1:numat), kind=c_int)
@@ -95,9 +106,114 @@ double precision function PM6_DH_Dispersion(l_grad)
   E_disp = PM6_DH_Disp(0, numat)
   PM6_DH_Dispersion = E_disp
   if (l_grad) call cpu_fd_gradient(dxyz)
+  if (l_grad .and. disp_smooth) call sp3_weight_gradient(dxyz)
   return
 
 contains
+
+  ! HB-SMOOTH: disp_wsp3(i), the weight of the sp3 C6 of carbon i, from its number of bonds counted with the
+  ! cut-offs of set_up_dentate, each bond switched over hbs_width (hbs_switch): n = 4 gives 1, n <= 3 or
+  ! n >= 5 gives 0, in between 10t**3 - 15t**4 + 6t**5 of the distance t to 3 or 5.  dwdcn: d disp_wsp3 / dn.
+  subroutine sp3_weights()
+    implicit none
+    integer :: j
+    double precision :: cn, t
+    if (allocated(disp_wsp3)) then
+      if (size(disp_wsp3) < numat) deallocate (disp_wsp3)
+    end if
+    if (.not. allocated(disp_wsp3)) allocate (disp_wsp3(numat))
+    if (allocated(dwdcn)) deallocate (dwdcn)
+    allocate (dwdcn(numat), rad(numat))
+    if (allocated(radius)) then
+      if (size(radius) >= numat) then
+        rad = radius(1:numat)
+      else
+        call extvdw_for_MOZYME (rad, atom_radius_covalent)
+      end if
+    else
+      call extvdw_for_MOZYME (rad, atom_radius_covalent)
+    end if
+    disp_wsp3 = 0.d0
+    dwdcn = 0.d0
+    do i = 1, numat
+      if (nat(i) /= 6) cycle
+      cn = 0.d0
+      do j = 1, numat
+        if (j /= i) cn = cn + hbs_switch(dist(i, j), bond_cut(i, j))
+      end do
+      if (cn > 3.d0 .and. cn < 5.d0) then
+        t = 1.d0 - abs(cn - 4.d0)
+        disp_wsp3(i) = t**3*(10.d0 - 15.d0*t + 6.d0*t**2)
+        dwdcn(i) = sign(30.d0*t**2*(1.d0 - t)**2, 4.d0 - cn)
+      end if
+    end do
+  end subroutine sp3_weights
+
+  ! HB-SMOOTH: the gradient of the dispersion through disp_wsp3 (cpu_fd_gradient keeps the weights fixed):
+  ! dE/dw of each carbon with a bond being switched, by central differences of its pair energies, times
+  ! dw/dn dn/dr
+  subroutine sp3_weight_gradient(g)
+    implicit none
+    double precision, intent(inout) :: g(*)
+    integer :: j
+    double precision :: w0, dedw, r, ds, fac
+    do i = 1, numat
+      if (dwdcn(i) == 0.d0) cycle
+      w0 = disp_wsp3(i)
+      disp_wsp3(i) = w0 + 1.d-3
+      dedw = PM6_DH_Disp(i, 1)
+      disp_wsp3(i) = w0 - 1.d-3
+      dedw = (dedw - PM6_DH_Disp(i, 1))/2.d-3
+      disp_wsp3(i) = w0
+      do j = 1, numat
+        if (j == i) cycle
+        r = dist(i, j)
+        ds = hbs_dswitch(r, bond_cut(i, j))
+        if (ds == 0.d0) cycle
+        fac = dedw*dwdcn(i)*ds/r
+        do k = 1, 3
+          g(3*(j - 1) + k) = g(3*(j - 1) + k) + fac*(coord(k, j) - coord(k, i))
+          g(3*(i - 1) + k) = g(3*(i - 1) + k) - fac*(coord(k, j) - coord(k, i))
+        end do
+      end do
+    end do
+  end subroutine sp3_weight_gradient
+
+  double precision function dist(a, b)
+    implicit none
+    integer, intent(in) :: a, b
+    dist = sqrt((coord(1, a) - coord(1, b))**2 + (coord(2, a) - coord(2, b))**2 + (coord(3, a) - coord(3, b))**2)
+  end function dist
+
+  ! the distance below which set_up_dentate counts a and b as bonded
+  double precision function bond_cut(a, b)
+    implicit none
+    integer, intent(in) :: a, b
+    integer :: il, iu, m
+    double precision :: safety
+    il = min(nat(a), nat(b))
+    iu = max(nat(a), nat(b))
+    safety = 1.1d0
+    select case (il)
+      case (1)
+        if (iu == 6) safety = 1.25d0
+      case (5)
+        if (iu == 7) safety = 1.0d0
+      case (6)
+        if (iu < 8) safety = 1.2d0
+      case (16)
+        if (iu == 16) safety = 1.2d0
+    end select
+    if (pdb_label) then
+      if (il /= 1 .and. iu /= 1 .and. txtatm(a)(18:27) == txtatm(b)(18:27)) then
+        do m = 1, 20
+          if (txtatm(a)(18:20) == tyres(m)) exit
+        end do
+        if (m < 21) safety = safety*1.05d0
+      end if
+    end if
+    bond_cut = safety*(rad(a) + rad(b))
+  end function bond_cut
 
   ! Numerical gradient of the dispersion energy (forward difference, one
   ! O(numat) sweep per displaced coordinate), added on to g(3*numat).
@@ -136,6 +252,7 @@ double precision function PM6_DH_Disp(set_a, nsa)
   use common_arrays_C, only: nat, nbonds, tvec, coord, dxyz
   use molkst_C, only : Rij => Rab, method_PM7, numcal, line, id, l11, l21, l31, numat, &
     l1u, l2u, l3u, l123
+  use hb_smooth_C, only : disp_smooth, disp_wsp3
   use chanel_C, only : iw
   use elemts_C, only : atom_names
   implicit none
@@ -246,7 +363,9 @@ double precision function PM6_DH_Disp(set_a, nsa)
       nj = nat(j)
       if (nj > 86) cycle
       if (ni == 6) then
-        if (nbonds(i) == 4) then
+        if (disp_smooth) then
+          C6i = 1.65d0 - 0.70d0*disp_wsp3(i)
+        else if (nbonds(i) == 4) then
           C6i = 0.95d0
         else
           C6i = 1.65d0
@@ -255,7 +374,9 @@ double precision function PM6_DH_Disp(set_a, nsa)
         C6i = C(ni)
       end if
       if (nj == 6) then
-        if (nbonds(j) == 4) then
+        if (disp_smooth) then
+          C6j = 1.65d0 - 0.70d0*disp_wsp3(j)
+        else if (nbonds(j) == 4) then
           C6j = 0.95d0
         else
           C6j = 1.65d0

@@ -35,7 +35,8 @@ minimizer starts each call with a step of 1 nm over all coordinates together, wh
 (with it, the first QM/MM minimization stopped on an SCF that did not converge); its steps are kept on the forces, not
 on the energy, whose noise is larger than the energy left in the last iterations. An SCF that does not converge all
 the same is started afresh at the last accepted structure, and the step shortened; a line search that keeps no step
-is repeated downhill, then with the SCF at the current structure started afresh, and its trials go to the log.
+is repeated downhill, then from the energy and forces of the current structure computed again, and its trials go to
+the log.
 --probe N checks at the reactant and at the first N windows that do not converge whether the energy agrees with the
 forces (scan_probe.csv). The hydrogens and ions are placed with the same random numbers for every --seed and the
 hydrogens minimized on OpenMM's Reference platform, so that all replicas solvate the same system, and on CUDA the
@@ -82,10 +83,12 @@ def minimize(evaluate, restart, x, iters, fmax, max_step, focus, memory=10, rise
     of a T4 run (552409e4) with 12-40 kJ/mol/nm left on a QM atom.
     evaluate(x) returns the energy (kJ/mol) and its gradient (n, 3; kJ/mol/nm), or None when the SCF did not converge;
     restart(x) then starts the SCF afresh at the last accepted x, and the step is cut to a quarter.  When no step is
-    kept, the search is repeated downhill without the L-BFGS memory, and then once more with the energy and forces of
-    x from an SCF started afresh: each trial starts its SCF from the LMOs of the one before, so after a long trial the
-    SCF may sit in another solution.  note(text), if given, gets the trials of every search that kept no step, and the
-    energy of x again before and after the fresh start (a change before it means the SCF had moved).  Stops
+    kept, the search is repeated downhill without the L-BFGS memory, and then once more from the energy and forces of
+    x computed again: in a trypsin-BPTI scan (3b1b0e3b) the energy of x had changed by 0.83-0.92 kJ/mol since it was
+    accepted, from an update of the bonds MOPAC's PM7 dispersion takes the carbon types from, made every ten
+    gradients (HB-SMOOTH switches those bonds now; docs/QMMM_OPENMM.md).  Starting the SCF afresh there instead, from
+    the Lewis structure, did not converge in the middle of a proton transfer.  note(text), if given, gets the trials
+    of every search that kept no step and the change of the energy of x.  Stops
     when the largest force is below fmax; when no step is kept after that, or the largest force has not reached a new
     low in patience iterations, converged then if the atoms in focus are below fmax; or after iters iterations.
     Returns x, the largest force, the largest on the focus atoms, whether it converged, the number of SCFs that did not
@@ -99,7 +102,7 @@ def minimize(evaluate, restart, x, iters, fmax, max_step, focus, memory=10, rise
         if eg is None:
             raise RuntimeError("the SCF did not converge at the starting structure")
     e, g = eg
-    mem, it, stalled, low, it_low, fresh = [], 0, False, np.inf, 0, False
+    mem, it, stalled, low, it_low, redone = [], 0, False, np.inf, 0, False
     while True:
         f = np.linalg.norm(g, axis=1)
         if f.max() < low:
@@ -137,7 +140,7 @@ def minimize(evaluate, restart, x, iters, fmax, max_step, focus, memory=10, rise
                 kept = True
                 break
             t *= min(0.9, max(0.1, slope / (slope - d1))) if d1 > 0 else 0.5
-        if not kept:                        # once more downhill, then with a fresh SCF, then stop
+        if not kept:                        # once more downhill, then from x computed again, then stop
             misses += 1
             if note:
                 step = np.linalg.norm(p, axis=1).max() * 10.0
@@ -146,26 +149,24 @@ def minimize(evaluate, restart, x, iters, fmax, max_step, focus, memory=10, rise
                      + ", ".join(f"{tt * step:.1e} A {de:+.3f} kJ/mol {r:+.2f}" for tt, de, r in trials))
             if mem:
                 mem = []
-            elif not fresh:
-                again = evaluate(x)             # from the LMOs the trials left
-                fails += again is None
-                restart(x)
+            elif not redone:
                 eg = evaluate(x)
+                if eg is None:
+                    fails += 1
+                    restart(x)
+                    eg = evaluate(x)
                 if eg is None:
                     fails += 1
                     stalled = True
                     continue
                 if note:
-                    note("at the same structure, energy again "
-                         + (f"{again[0] - e:+.2e} kJ/mol (forces differ by up to {np.abs(again[1] - g).max():.1e})"
-                            if again else "not computed (SCF did not converge)")
-                         + f", from an SCF started afresh {eg[0] - e:+.2e} kJ/mol (forces differ by up to "
+                    note(f"at the same structure, energy again {eg[0] - e:+.2e} kJ/mol (forces differ by up to "
                          f"{np.abs(eg[1] - g).max():.1e} kJ/mol/nm)")
-                (e, g), fresh = eg, True
+                (e, g), redone = eg, True
             else:
                 stalled = True
             continue
-        fresh = False
+        redone = False
         s, y = (t * p).ravel(), (eg[1] - g).ravel()
         if s.dot(y) > 1e-10:
             mem = (mem + [(s, y, 1.0 / s.dot(y))])[-memory:]
@@ -434,6 +435,13 @@ def main():
                       f"kJ/mol/nm", flush=True)
         sim.context.setPositions(y0)
 
+    def write_rows(path):
+        keys = list(rows[0])
+        with open(path, "w") as fh:
+            fh.write(",".join(keys) + "\n")
+            for r in rows:
+                fh.write(",".join(r[k] if isinstance(r[k], str) else f"{r[k]:.6f}" for k in keys) + "\n")
+
     def window(label, targets, iters):
         """targets: one value per coordinate (A), or None for no restraint"""
         t1, calls = time.perf_counter(), qmmm.calls
@@ -482,6 +490,7 @@ def main():
         row.update(n_imag=float(np.sum(nu < 0)) if a.hessian and targets is None else float("nan"),
                    freq1=nu[0], freq2=nu[1], freq3=nu[2], **{w[2]: dist(x, w[0], w[1]) for w in watch})
         rows.append(row)
+        write_rows(f"{a.out}_partial.csv")      # what is done, should the run stop (scan.csv at the end)
         print(f"{label:>8s} target {row['target']:6.3f}  d {row['d']:6.3f}  "
               + (f"target2 {row['target2']:6.3f}  d2 {row['d2']:6.3f}  " if len(coords) > 1 else "")
               + f"E {row['e'] - rows[0]['e']:9.2f} kJ/mol  restraint {e_rest:7.2f}  fmax {fmax:6.1f} (QM {fqm:5.1f})"
@@ -544,11 +553,9 @@ def main():
             window(f"r_{pts[p]['window']}", None, a.release_iter)
     app.PDBFile.writeFooter(sub.topology, frames)
     frames.close()
-    keys = list(rows[0])
-    with open(f"{a.out}.csv", "w") as fh:
-        fh.write(",".join(keys) + "\n")
-        for r in rows:
-            fh.write(",".join(r[k] if isinstance(r[k], str) else f"{r[k]:.6f}" for k in keys) + "\n")
+    write_rows(f"{a.out}.csv")
+    if os.path.exists(f"{a.out}_partial.csv"):
+        os.remove(f"{a.out}_partial.csv")
     if probes:
         with open(f"{a.out}_probe.csv", "w") as fh:
             fh.write(",".join(probes[0]) + "\n")

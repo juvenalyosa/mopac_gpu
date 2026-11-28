@@ -57,6 +57,7 @@ subroutine find_XH_bonds(acc, nacc, h_b, nhb)
   use molkst_C, only : numat, method_PM7, method_pm6_dh_plus, method_pm6_d3h4, method_pm6_d3h4x, id
   use common_arrays_C, only: nat
   use hbond_neighbours_C, only : hb_nbr_ready, hb_nbr_rcut, hb_nbr_start, hb_nbr_list
+  use hb_smooth_C, only : hbs_on, hbs_width
   implicit none
   integer :: nacc, nhb
 
@@ -78,6 +79,8 @@ subroutine find_XH_bonds(acc, nacc, h_b, nhb)
       RAH = 1.15d0
       is = 16
     end if
+!  HB-SMOOTH (hb_smooth_C): the H bonds up to RAH + hbs_width, weighted by the switch at RAH
+    if (hbs_on) RAH = RAH + hbs_width
     used = .false.
     nacc = 0
     nhb  = 0
@@ -127,6 +130,7 @@ subroutine find_H__Y_bonds(acc_a, nacc_a, acc_b, nacc_b, bonding_a_h, nb_a_h, hb
   use molkst_C, only : keywrd, method_pm7, numat, id
   use common_arrays_C, only : coord
   use hbond_neighbours_C, only : hb_nbr_ready, hb_nbr_rcut, hb_nbr_start, hb_nbr_list
+  use hb_smooth_C, only : hbs_on, hbs_width
   implicit none
   integer :: nacc_a, nacc_b, nb_a_h, nrpairs, max_h_bonds
   integer :: acc_a(nacc_a), acc_b(nacc_b), bonding_a_h(nb_a_h), hblist1(max_h_bonds), hblist2(max_h_bonds), hblist3(max_h_bonds)
@@ -186,6 +190,7 @@ subroutine find_H__Y_bonds(acc_a, nacc_a, acc_b, nacc_b, bonding_a_h, nb_a_h, hb
       RAH = 1.15d0
       cutoff = 5.5d0
     end if
+    if (hbs_on) RAH = RAH + hbs_width
     use_lists = (id == 0 .and. hb_nbr_ready .and. hb_nbr_rcut >= RAH .and. nacc_b > 0)
     if (use_lists) then
       allocate (is_h(numat), pos_h(numat), kcand(nacc_b), stat=stat)
@@ -341,7 +346,8 @@ subroutine find_H__Y_bonds(acc_a, nacc_a, acc_b, nacc_b, bonding_a_h, nb_a_h, hb
                     end if
                     i1 = next_pair(i1)
                   end do
-                  if (dup) cycle
+!  HB-SMOOTH: both kept, the second weighted by 1 - S(its X-H) (hbs_weight)
+                  if (dup .and. .not. hbs_on) cycle
                   nrpairs = nrpairs + 1 !  k = Distant acceptor atom
                   if (nrpairs > max_h_bonds) then
                     call mopend("The default array size for hydrogen bonds is too small")
@@ -416,6 +422,7 @@ subroutine find_H__Y_bonds(acc_a, nacc_a, acc_b, nacc_b, bonding_a_h, nb_a_h, hb
   use molkst_C, only : numat, line, moperr, id
   use chanel_C, only : iw
   use hbond_neighbours_C, only : hb_nbr_build, hb_nbr_clear
+  use hb_smooth_C, only : hbs_on, hbs_width
   implicit none
     integer, intent (in) :: max_h_bonds
     integer, intent (out) :: hblist1(max_h_bonds), hblist2(max_h_bonds), hblist3(max_h_bonds), nrpairs
@@ -438,6 +445,7 @@ subroutine find_H__Y_bonds(acc_a, nacc_a, acc_b, nacc_b, bonding_a_h, nb_a_h, hb
         if (nat(i) >= 1 .and. nat(i) <= 94) cmax = max(cmax, covrad(nat(i)))
       end do
       rcut = max(1.4d0, 2.d0*cmax)*1.05d0 + 0.01d0
+      if (hbs_on) rcut = rcut + hbs_width
       call hb_nbr_build(numat, coord, rcut)
     end if
 !

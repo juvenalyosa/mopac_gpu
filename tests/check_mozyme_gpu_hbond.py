@@ -15,7 +15,8 @@ analytic gradient, the CPU a numerical one: |dE| <= 1e-6, max |dgrad| <= 1e-3.  
 
 Systems: chignolin and crambin (S: d orbitals), DNA dodecamer 1BNA neutral (P: d orbitals) and the 1BNA anion
 in COSMO water (EPS=78.4 SWIG) at the geometry where an optimization without HB-SMOOTH stuck on an H-bond kink
-(tests/data/mozyme_dna_cosmo/1BNA_anion_water_kink.arc); each with the standard correction and with HB-SMOOTH.
+(tests/data/mozyme_dna_cosmo/1BNA_anion_water_kink.arc); each with the standard correction and with HB-SMOOTH
+(its angular part: MOPAC_HB_SMOOTH_BONDS=0, since the switched bonds run on the CPU only).
 """
 
 from __future__ import annotations
@@ -50,7 +51,9 @@ def run(mopac: Path, work: Path, name: str, keywords: str, geometry: Path) -> di
     d = work / name
     d.mkdir(parents=True, exist_ok=True)
     (d / "j.mop").write_text(deck(name, keywords, geometry))
-    env = dict(os.environ, MOPAC_GPU_DISP_CHECK="1")
+    # HB-SMOOTH also switches the bonds of the two corrections, on the CPU (src/corrections/hb_smooth_bonds.F90);
+    # MOPAC_HB_SMOOTH_BONDS=0 keeps the angular part only, which the device kernels compute
+    env = dict(os.environ, MOPAC_GPU_DISP_CHECK="1", MOPAC_HB_SMOOTH_BONDS="0")
     t0 = time.perf_counter()
     subprocess.run([str(mopac), "j.mop"], cwd=d, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     out = d / "j.out"

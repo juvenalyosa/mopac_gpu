@@ -653,10 +653,37 @@ derivative of the MOPAC energy agreed with the forces to within 6.1 % for displa
 three; at 10⁻³ nm it was off by up to a factor of 2.8 in one of them, and a fresh session at the same structure changed
 the MOPAC forces by up to 6.5 kJ/mol/nm there (1.1 at the reactant). The 12 windows that did not converge (fmax_qm
 17–255 kJ/mol/nm; 4 of them at the corner of the map with the proton held about 1.03 A from NE2, 4 near the middle of the
-proton transfer) stopped because no step was kept, downhill either. Each trial of a line search starts its SCF from the
-LMOs of the trial before, so after a long trial the SCF may sit in another solution; a search that keeps no step is
-now repeated once more with the energy and forces of the current structure from an SCF started afresh, its trials go
-to the log, and `scan.csv` counts such searches (`no_step`).
+proton transfer) stopped because no step was kept, downhill either.
+
+The next run (commit 3b1b0e3b, an L4) logged those searches (`scan.log`, `no_step` in `scan.csv`) and showed why: the
+energy itself has steps. In 19 of them, every trial lay 0.83–0.92 kJ/mol above the energy the structure had when it
+was accepted, and so did the same structure computed again; in three, the structure computed again kept its energy but
+every trial, however short, lay 0.33–2.8 kJ/mol above it. Both come from the PM7 corrections, which take bonds from
+interatomic distances at hard cut-offs (checked on the CPU with the QM region of that run alone, against a conventional
+PM7 SCF):
+
+- the dispersion gives a carbon the C6 of an sp3 carbon when it has four bonds, and the QM/MM session updates the bonds
+  every ten gradients (`lewis`, called from `deriv`): when the C of Lys15 gains or loses its bond to OG, its dispersion
+  with the rest of the QM region changes by 0.19–0.21 kcal/mol at whichever gradient comes next. Along the windows of
+  one replica, one session and a fresh session at each structure differed by that much at 15 of 167 structures, in the
+  dispersion term alone (Mulliken charges equal to 10⁻⁶ e, the other terms equal); a fresh session agreed with the
+  conventional SCF to 2·10⁻⁴ kcal/mol;
+- the H-bond correction counts the atoms bonded to its donor and acceptor at the sum of their covalent radii times 4/3
+  (N–H 1.373, O–H 1.267, C–O 1.840 A) and keeps an H bond only while X–H < 1.4 A: the energy stepped by −0.32 kcal/mol
+  when the proton of Ser195 crossed 1.373 A from NE2, and windows stopped with HG–NE2 at 1.373 A and with OG–C at
+  1.840 A, pinned on the step. The C–O cut-off of the dispersion's bonds is 1.65 A (1.1 × (0.77 + 0.73)): across it,
+  −0.19 kcal/mol; window g8_5 of that replica stopped at 1.648 A.
+
+`HB-SMOOTH`, which the QM/MM session always uses, now switches those bonds too (`src/corrections/hb_smooth_bonds.F90`):
+each decision is a smooth function over ±0.05 A of its cut-off, an H-bond entry with a bond in that range is computed
+with the bond and without it and the two weighted, and the dispersion counts the bonds of each carbon from the current
+geometry at every call. Beyond 0.05 A from every cut-off the energy is that of the standard correction (to 10⁻⁶
+kcal/mol at 15 structures of that replica); across the cut-offs it has no step, the gradient of the switched terms
+agrees with central differences to 6·10⁻⁴ kcal/(mol A), and one session along the 167 structures gave the energies of
+fresh sessions to 4·10⁻⁵ kcal/mol. These two corrections then run on the CPU (with `MOPAC_HB_SMOOTH_BONDS=0`, the
+angular part of `HB-SMOOTH` alone and the GPU kernels). A search that keeps no step is repeated once more from the
+energy and forces of the current structure computed again; starting the SCF afresh there instead (3b1b0e3b) did not
+converge in the middle of the proton transfer and stopped a replica. `scan_partial.csv` holds the windows done so far.
 
 OpenMM's `Modeller` places the hydrogens it adds and the ions with Python's random numbers, and minimizes the
 hydrogens on the default platform, which is not deterministic on a GPU or on the multithreaded CPU platform: the
