@@ -38,9 +38,12 @@ the same is started afresh at the last accepted structure, and the step shortene
 is repeated downhill, then from the energy and forces of the current structure computed again, and its trials go to
 the log.
 --probe N checks at the reactant and at the first N windows that do not converge whether the energy agrees with the
-forces (scan_probe.csv). The hydrogens and ions are placed with the same random numbers for every --seed and the
+forces (scan_probe.csv), and times at the reactant the QM/MM part with and without the switched bonds of HB-SMOOTH
+(which put the H-bond and dispersion corrections on the CPU). The hydrogens and ions are placed with the same random numbers for every --seed and the
 hydrogens minimized on OpenMM's Reference platform, so that all replicas solvate the same system, and on CUDA the
-forces are computed deterministically, so that the same --seed gives the same MM equilibration on the same GPU.
+forces are computed deterministically. The same --seed has not given the same MM equilibration all the same (the test
+and the first replica of the Colab runs at 3b1b0e3b and 8e19b5f9): the log gives a digest of the positions after each
+step of the MM preparation, to show where two runs part.
 
 Writes scan.csv, one row per window: the restraint target and the value reached (target, d; target2, d2 for the second
 coordinate), the potential energy without the restraints (kJ/mol, MM + QM/MM), the energy of the scan restraints, the
@@ -55,6 +58,7 @@ the path depends on its history.
 """
 
 import argparse
+import hashlib
 import os
 import random
 import sys
@@ -248,6 +252,10 @@ def main():
     print(f"system: {top.getNumAtoms()} atoms, box {top.getPeriodicBoxVectors()[0][0].value_in_unit(u.angstrom):.1f} A",
           flush=True)
 
+    def digest(p):
+        """the first 12 hex digits of the SHA-1 of the positions (nm, float64): equal digits, the same structure"""
+        return hashlib.sha1(np.ascontiguousarray(p.value_in_unit(u.nanometer), dtype=np.float64)).hexdigest()[:12]
+
     def make_system(flexible=False):
         if flexible:            # for the minimizations: no constraints, so that the forces vanish at a minimum
             return ff.createSystem(top, nonbondedMethod=app.PME, nonbondedCutoff=1.0 * u.nanometer,
@@ -274,6 +282,32 @@ def main():
                 return fm, fm < a.fmax or flat >= 2
             e_last = min(e, e_last)
 
+    if a.probe:
+        # is the MM preparation deterministic on this platform?  In two contexts: energy and forces at the built
+        # structure, OpenMM's minimizer from it, then 1 ps of MD from the same minimized structure and seed
+        t0, rep = time.perf_counter(), []
+        for _ in range(2):
+            integ = mm.LangevinMiddleIntegrator(a.temperature * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds)
+            integ.setRandomNumberSeed(a.seed)
+            s2 = app.Simulation(top, make_system(), integ, plat, props)
+            s2.context.setPositions(pos)
+            st = s2.context.getState(getEnergy=True, getForces=True)
+            r = [f"{st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole):.6f}",
+                 hashlib.sha1(np.ascontiguousarray(st.getForces(asNumpy=True).value_in_unit(kjnm))).hexdigest()[:12]]
+            s2.minimizeEnergy()
+            xmin = s2.context.getState(getPositions=True).getPositions(asNumpy=True)
+            r.append(digest(xmin))
+            s2.context.setPositions(rep[0][3] if rep else xmin)
+            s2.context.setVelocitiesToTemperature(a.temperature * u.kelvin, a.seed)
+            s2.step(500)
+            r += [xmin, digest(s2.context.getState(getPositions=True).getPositions(asNumpy=True))]
+            rep.append(r)
+            del s2
+        print("probe MM preparation, twice: energy at the built structure {} / {} kJ/mol, forces {} / {}; minimized {} "
+              "/ {}; 1 ps of MD from the first minimized structure {} / {} ({:.0f} s)".format(
+                  rep[0][0], rep[1][0], rep[0][1], rep[1][1], rep[0][2], rep[1][2], rep[0][4], rep[1][4],
+                  time.perf_counter() - t0), flush=True)
+
     # MM equilibration, as run_qmmm_md.py
     t0 = time.perf_counter()
     integ = mm.LangevinMiddleIntegrator(a.temperature * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds)
@@ -281,6 +315,8 @@ def main():
     sim = app.Simulation(top, make_system(), integ, plat, props)
     sim.context.setPositions(pos)
     sim.minimizeEnergy()
+    dig = [digest(pos),
+           digest(sim.context.getState(getPositions=True).getPositions(asNumpy=True))]
     sim.context.setVelocitiesToTemperature(a.temperature * u.kelvin, a.seed)
     sim.step(int(a.mm_equil_ps * 500))
     print(f"MM equilibration {a.mm_equil_ps} ps: {time.perf_counter() - t0:.1f} s (deterministic forces: "
@@ -288,6 +324,7 @@ def main():
     # minimize the whole system with MM, so that the atoms fixed below sit at a minimum of their energy
     t0 = time.perf_counter()
     xeq = sim.context.getState(getPositions=True).getPositions()
+    dig.append(digest(sim.context.getState(getPositions=True).getPositions(asNumpy=True)))
     mmsim = app.Simulation(top, make_system(flexible=True), mm.VerletIntegrator(0.5 * u.femtoseconds), plat, props)
     mmsim.context.setPositions(xeq)
     e1 = mmsim.context.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
@@ -297,6 +334,9 @@ def main():
     print(f"MM minimization (flexible bonds): {st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole) - e1:.3f} "
           f"kJ/mol, largest force {f:.1f} kJ/mol/nm, {time.perf_counter() - t0:.1f} s" + ("" if ok else
           " NOT CONVERGED"), flush=True)
+    dig.append(digest(st.getPositions(asNumpy=True)))
+    print("MM preparation, digests of the positions: built {}, minimized {}, equilibrated {}, minimized again {}"
+          .format(*dig), flush=True)
     del mmsim, sim
 
     # QM region and restraint
@@ -418,6 +458,22 @@ def main():
               f"{np.linalg.norm(fq[i]):.1f}, OpenMM part {np.linalg.norm(fm[i]):.1f}); MOPAC energy again "
               f"{eq2 - eq:+.1e} kJ/mol (forces {np.abs(fq2 - fq).max():.1e}), from a fresh session {eq3 - eq:+.1e} "
               f"(forces {np.abs(fq3 - fq).max():.1e})", flush=True)
+        if label == "reactant":
+            # what the switched bonds of HB-SMOOTH cost: with them the H-bond and dispersion corrections run on the
+            # CPU, without them (MOPAC_HB_SMOOTH_BONDS=0) on the GPU; read by MOPAC at every evaluation
+            old, ms = os.environ.get("MOPAC_HB_SMOOTH_BONDS"), {"1": [], "0": []}
+            for v in ("1", "0", "1", "0"):
+                os.environ["MOPAC_HB_SMOOTH_BONDS"] = v
+                t0 = time.perf_counter()
+                for _ in range(10):
+                    computed(getEnergy=True, getForces=True, groups=QMG)
+                ms[v].append((time.perf_counter() - t0) * 100)
+            if old is None:
+                del os.environ["MOPAC_HB_SMOOTH_BONDS"]
+            else:
+                os.environ["MOPAC_HB_SMOOTH_BONDS"] = old
+            print(f"probe {label}: QM/MM part at this structure, {np.mean(ms['1']):.1f} ms per evaluation with the "
+                  f"bonds of HB-SMOOTH switched, {np.mean(ms['0']):.1f} without (MOPAC_HB_SMOOTH_BONDS=0)", flush=True)
         one = np.zeros_like(ft)
         one[i] = ft[i] / np.linalg.norm(ft[i])
         for name, dv in (("all moving atoms", ft / np.linalg.norm(ft)), ("that atom alone", one)):

@@ -685,15 +685,33 @@ angular part of `HB-SMOOTH` alone and the GPU kernels). A search that keeps no s
 energy and forces of the current structure computed again; starting the SCF afresh there instead (3b1b0e3b) did not
 converge in the middle of the proton transfer and stopped a replica. `scan_partial.csv` holds the windows done so far.
 
+With that (commit 8e19b5f9, a T4) all 764 windows of five maps converged, no SCF failed, and two line searches kept no
+step, both in one window (g1_9 of replica 5, which converged all the same), every trial 0.13–0.20 kJ/mol above the
+structure. Along the straight line between the start and the end of that window, the QM region alone has a step of
+0.050 kcal/mol in the H-bond term: `setup_DH_Plus` picks the atoms that set the angles and torsions by their distance
+from H, the farthest first, and there HB3 and the link atom on CB of Ser195 were equally far, 4.512 A, from the amide H
+of Lys15 (in its H bond to OG, whose only bond is then the one to CB). `HB-SMOOTH` now switches these choices too, over
+±0.05 A of the difference of the two distances (`hb_farther`), as it switches the bonds. Checked on the CPU with the QM
+region of the five replicas alone, along the straight lines between consecutive windows of the maps (g and b), in one
+session and steps of at most 0.01 A for any atom: the change of the heat over each step agreed with the trapezoid of
+the gradient to at most 0.009–0.016 kcal/mol per replica, and to 1.1·10⁻⁴ in the 15 steps above 0.005 when repeated at
+0.001 A (the curvature of the switches, not steps); with `MOPAC_HB_SMOOTH_BONDS=0`, replica 5 alone had 26 steps where the two
+differed by more than 0.005 kcal/mol, up to 1.04 (0.95 of it in the H-bond term). Across the new switch the gradient agrees with central
+differences to 0.011 kcal/(mol A).
+
 OpenMM's `Modeller` places the hydrogens it adds and the ions with Python's random numbers, and minimizes the
 hydrogens on the default platform, which is not deterministic on a GPU or on the multithreaded CPU platform: the
 short test and replica 1 of the A100 run, both seed 1, had 46 583 and 46 658 atoms. The script seeds the random
 numbers, the same for every `--seed`, and minimizes the hydrogens on the Reference platform, so that all replicas
 solvate the same system (two builds of trypsin-BPTI on a Mac then gave the same coordinates; seeded but on the CPU or
 OpenCL platform, 36 596 and 36 599 atoms). On CUDA the forces are computed deterministically
-(`DeterministicForces`), so that the same `--seed` gives the same MM equilibration on the same GPU. An earlier
-observation, the same seeds giving reactants 0.01–0.11 A apart in the OG–C distance on an L4, was made with neither, and
-does not tell which of the two caused it.
+(`DeterministicForces`). The same `--seed` has not given the same MM equilibration all the same: in the L4 run at
+3b1b0e3b and the T4 run at 8e19b5f9, the test and replica 1 (both seed 1) built the same system, but their MM
+minimizations after the equilibration lowered the energy by amounts 581 and 566 kJ/mol apart (over the five seeds of
+the T4 run, 1 956 kJ/mol), and the reactant's OG–C came out at 2.347 and 2.416 A on the T4. Where they part is not known yet: the log now gives a digest of the positions after
+each step of the MM preparation, and `--probe` computes the energy and forces at the built structure, runs OpenMM's
+minimizer and 1 ps of MD twice, in two contexts, and compares them. An earlier observation, the same seeds giving
+reactants 0.01–0.11 A apart in the OG–C distance on an L4, was made with neither seeding nor deterministic forces.
 
 `scan.csv` gives, per window, the targets and the values reached, the energy without the restraints, the QM heat, the
 forces left, the number of QM/MM evaluations, of SCFs that did not converge and of line searches that kept no step,

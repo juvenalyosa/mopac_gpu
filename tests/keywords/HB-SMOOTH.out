@@ -17,6 +17,7 @@
  *  DUMP=N     - RESTART FILE WRITTEN EVERY 7200.0 SECONDS REQUESTED
  *  GRADIENTS  - ALL GRADIENTS TO BE PRINTED
  *  HB-SMOOTH  - SMOOTH ANGULAR TERMS IN THE PM6-DH+ / PM7 H-BOND CORRECTION
+ *             AND SWITCHED BONDS IN ITS H-BOND AND DISPERSION CORRECTIONS
  *******************************************************************************
 PM7 1SCF HB-SMOOTH GRADIENTS
  Water dimer: smooth PM7 hydrogen-bond correction (HB-SMOOTH)

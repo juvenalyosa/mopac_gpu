@@ -225,11 +225,11 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
       if (prt) call prt_hbonds(hbs_list(ii, 5), H, hbs_list(ii, 1), sum)
       if (.not. l_grad .or. sum == 0.d0) cycle
       nd_list = 0
-      do i = 1, 9 + 2*hbs_nmarg(ii)
+      do i = 1, 9 + 3*hbs_nmarg(ii)
         if (i <= 9) then
           j = hbs_list(ii, i)
         else
-          j = hbs_marg(1 + mod(i - 10, 2), 1 + (i - 10)/2, ii)
+          j = hbs_marg(1 + mod(i - 10, 3), 1 + (i - 10)/3, ii)
         end if
         if (j <= 0) cycle
         do l = 1, nd_list
@@ -355,7 +355,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
   use molkst_C, only : numat, id
   use common_arrays_C, only: hblist
   use hbond_neighbours_C, only : hb_nbr_ready, hb_nbr_rcut, hb_nbr_start, hb_nbr_list
-  use hb_smooth_C, only : hb_bonded
+  use hb_smooth_C, only : hb_bonded, hb_farther
   implicit none
   integer :: nrpairs, nrbondsa(nrpairs), nrbondsb(nrpairs)
   logical :: l_h_bonds
@@ -366,7 +366,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
   integer :: i, j, i1, k, l, m, m0, m1, bondlist(10,3), nrbondsc, cur_atom
   double precision :: xh_dist, sum, sum1, old_dist
   double precision, external :: distance, bonding
-  logical :: hbs1_ok, hbs2_ok, use_nbr
+  logical :: hbs1_ok, hbs2_ok, use_nbr, take
 !
 !  Solids: the atoms bonded to each atom (distance < bonding, ascending), found by one scan
 !  of all atoms the first time the atom is needed in this call.  Each search below then
@@ -415,7 +415,9 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
           l = 0
           do k = 1, 5
             sum1 = distance(i1, bondlist(k,1))
-            if (sum < sum1) then
+            take = (l == 0)
+            if (.not. take) take = hb_farther(i1, bondlist(k,1), bondlist(l,1))
+            if (take) then
               sum = sum1
               l = k
             end if
@@ -445,7 +447,9 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
           l = 0
           do k = 1, 5
             sum1 = distance(i1, bondlist(k,2))
-            if (sum < sum1) then
+            take = (l == 0)
+            if (.not. take) take = hb_farther(i1, bondlist(k,2), bondlist(l,2))
+            if (take) then
               sum = sum1
               l = k
             end if
@@ -480,7 +484,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
       old_dist = -1
       do k = 1, nrbondsa(i)
         xh_dist = distance(bondlist(k, 1), hblist(i, 9))
-        if (xh_dist > old_dist) then
+        if (farther(bondlist(k, 1), hblist(i, 2), old_dist)) then
           old_dist = xh_dist
           hblist(i, 2) = bondlist(k, 1)
         end if
@@ -488,24 +492,28 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
       old_dist = -1
       do k = 1, nrbondsa(i)
         xh_dist = distance(bondlist(k, 1), hblist(i, 9))
-        if (xh_dist > old_dist .and. bondlist(k, 1) /= hblist(i, 2)) then
-          old_dist = xh_dist
-          hblist(i, 3) = bondlist(k, 1)
+        if (bondlist(k, 1) /= hblist(i, 2)) then
+          if (farther(bondlist(k, 1), hblist(i, 3), old_dist)) then
+            old_dist = xh_dist
+            hblist(i, 3) = bondlist(k, 1)
+          end if
         end if
       end do
       old_dist = -1
       do k = 1, nrbondsa(i)
         xh_dist = distance(bondlist(k, 1), hblist(i, 9))
-        if (xh_dist > old_dist .and. bondlist(k, 1) /= hblist(i, 2) .and. bondlist(k, 1) /= hblist(i, 3)) then
-          old_dist = xh_dist
-          hblist(i, 4) = bondlist(k, 1)
+        if (bondlist(k, 1) /= hblist(i, 2) .and. bondlist(k, 1) /= hblist(i, 3)) then
+          if (farther(bondlist(k, 1), hblist(i, 4), old_dist)) then
+            old_dist = xh_dist
+            hblist(i, 4) = bondlist(k, 1)
+          end if
         end if
       end do    ! possible forth atom should be h
     else if (nrbondsa(i) == 2) then
       old_dist = -1
       do k = 1, nrbondsa(i)
         xh_dist = distance(bondlist(k, 1), hblist(i, 9))
-        if (xh_dist > old_dist) then
+        if (farther(bondlist(k, 1), hblist(i, 2), old_dist)) then
           old_dist = xh_dist
           hblist(i, 2) = bondlist(k, 1)
         end if
@@ -535,7 +543,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
       old_dist = -1
       do k = 1, nrbondsc
         xh_dist = distance(bondlist(k, 3), hblist(i, 9))
-        if (xh_dist > old_dist) then
+        if (farther(bondlist(k, 3), hblist(i, 3), old_dist)) then
           old_dist = xh_dist
           hblist(i, 3) = bondlist(k, 3)
         end if
@@ -564,7 +572,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
       old_dist = -1
       do k = 1, nrbondsb(i)
         xh_dist = distance(bondlist(k, 2), hblist(i, 9))
-        if (xh_dist > old_dist) then
+        if (farther(bondlist(k, 2), hblist(i, 6), old_dist)) then
           old_dist = xh_dist
           hblist(i, 6) = bondlist(k, 2)
         end if
@@ -572,24 +580,28 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
       old_dist = -1
       do k = 1, nrbondsb(i)
         xh_dist = distance(bondlist(k, 2), hblist(i, 9))
-        if (xh_dist > old_dist .and. bondlist(k, 2) /= hblist(i, 6)) then
-          old_dist = xh_dist
-          hblist(i, 7) = bondlist(k, 2)
+        if (bondlist(k, 2) /= hblist(i, 6)) then
+          if (farther(bondlist(k, 2), hblist(i, 7), old_dist)) then
+            old_dist = xh_dist
+            hblist(i, 7) = bondlist(k, 2)
+          end if
         end if
       end do
       old_dist = -1
       do k = 1, nrbondsb(i)
         xh_dist = distance(bondlist(k, 2), hblist(i, 9))
-        if (xh_dist > old_dist .and. bondlist(k, 2) /= hblist(i, 6) .and. bondlist(k, 2) /= hblist(i, 7)) then
-          old_dist = xh_dist
-          hblist(i, 8) = bondlist(k, 2)
+        if (bondlist(k, 2) /= hblist(i, 6) .and. bondlist(k, 2) /= hblist(i, 7)) then
+          if (farther(bondlist(k, 2), hblist(i, 8), old_dist)) then
+            old_dist = xh_dist
+            hblist(i, 8) = bondlist(k, 2)
+          end if
         end if
       end do      ! possible forth atom should be h
     else if (nrbondsb(i) == 2) then
       old_dist = -1
       do k = 1, nrbondsb(i)
         xh_dist = distance(bondlist(k, 2), hblist(i, 9))
-        if (xh_dist > old_dist) then
+        if (farther(bondlist(k, 2), hblist(i, 6), old_dist)) then
           old_dist = xh_dist
           hblist(i, 6) = bondlist(k, 2)
         end if
@@ -625,7 +637,7 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
       old_dist = -1
       do k = 1, nrbondsc
         xh_dist = distance(bondlist(k, 3), hblist(i, 9))
-        if (xh_dist > old_dist) then
+        if (farther(bondlist(k, 3), hblist(i, 7), old_dist)) then
           old_dist = xh_dist
           hblist(i, 7) = bondlist(k, 3)
         end if
@@ -657,6 +669,22 @@ double precision function Hydrogen_bond_corrections(l_grad, prt)
     l_h_bonds = .false.
   end if
   contains
+    logical function farther(a, b, b_dist)
+!
+!  a farther from the H of entry i than b, the farthest so far (b_dist < 0: none yet); hb_farther switches it.
+!  EH_plus_blend (hb_slot_orders) mixes the orders of the neighbours kept, so there the two outcomes give the
+!  same energy; what it does not cover is which atoms are kept: the third of four neighbours, the neighbour of
+!  an only neighbour.  All comparisons are switched, so that the energy is continuous whichever tie comes first.
+!
+      implicit none
+      integer, intent(in) :: a, b
+      double precision, intent(in) :: b_dist
+      if (b_dist < 0.d0) then
+        farther = .true.
+      else
+        farther = hb_farther(hblist(i, 9), a, b)
+      end if
+    end function farther
     subroutine nbr_range(atom, first, last)
 !
 !  Index range to scan for atoms bonded to "atom": the neighbour list of "atom"
