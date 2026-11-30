@@ -750,6 +750,72 @@ backward scan shows where the path depends on its history, and replicas from dif
 map depends on the snapshot. Example: the wiki, QM/MM example 59 (Ser195 of trypsin attacking the carbonyl carbon of
 Lys15 of BPTI while His57 takes its proton).
 
+## Umbrella sampling (`qmmm_umbrella.py`, `umbrella_fes.py`)
+
+In the trypsin–BPTI maps the tetrahedral adduct with the proton on His57 was a local minimum of the potential energy
+in 7 of 10 replicas, 0.1–0.8 kcal/mol below the highest point of the lowest path into it. Whether it is a minimum of
+the free energy at 300 K needs sampling. `qmmm_umbrella.py` runs umbrella sampling on the two coordinates of a
+`qmmm_scan.py` grid, and `umbrella_fes.py` turns the windows into a free-energy map:
+
+1. `qmmm_scan.py ... --release --save-states` writes, besides the map, the positions of the whole system at every
+   window (`scan_states.npz`, ~75 MB for the 46 676 atoms and ~130 windows of trypsin–BPTI).
+2. `qmmm_umbrella.py plan <dir> --product 1.7,0` takes the lowest path through the grid into the product's basin (the
+   basin where the `--release` minimizations ended beyond the two values of `--product`), and plans a window at every
+   grid point within `--band` steps of it, also beyond the grid. `--local K` keeps only the end of the path, from
+   its first point within K kcal/mol of its highest. `--free N` adds N trajectories without restraints from the
+   lowest structure in the product's basin. For the five L4 maps at a5569b79: 50–58 windows along the whole path,
+   22–30 with `--local 5`.
+3. `qmmm_umbrella.py run <dir> --worker k --workers N` builds the scan's system again and checks it with a digest of
+   the built positions. It then runs Langevin dynamics in its share of the windows:
+   - every atom moves, unlike the scan, where atoms beyond `--free-radius` stay fixed;
+   - the bonds to hydrogen are constrained outside the QM region and the water is rigid, as in `run_qmmm_md.py`;
+   - steps of 0.5 fs (see the time step above), 300 K, friction 1/ps;
+   - harmonic restraints set by the plan, `--k1` = 1000 and `--k2` = 250 kJ/mol/Å², which give spreads of 0.05 and
+     0.1 Å at 300 K, half the grid's steps;
+   - `--equil-ps` and then `--prod-ps`, the coordinates recorded every 5 fs.
+
+   Each ps goes to `umbrella/<window>.npz` with positions and velocities. A run that stops goes on from there, and a
+   longer `--prod-ps` extends the windows already done. An SCF that does not converge is started afresh at the
+   current structure, and the steps are run again from there.
+4. `umbrella_fes.py <dir> --reactant 2.0,0` decorrelates each window by its statistical inefficiency (pymbar) and
+   solves MBAR. The free energy F(ξ1, ξ2) is −kT ln of the unbiased weight in bins of 0.05 × 0.1 Å.
+   - The product is the local minimum reached by going down F, to the lowest neighbouring bin each time, from the
+     scan's product. The product has a basin when that walk ends inside its region.
+   - The saddle is the highest bin of the path from the reactant whose highest bin is lowest.
+   - The lowest bin of the product's region is not the product: that region also holds the slope below the saddle. On
+     a test surface with a basin 0.55 kcal/mol deep, that bin lay on the slope, and the depth came out zero even on the
+     exact F.
+   - The result counts as a free-energy minimum only when the product has a basin in five checks: all the production,
+     at least 95 % of 100 bootstrap resamplings whose map connects, each half of the production, and bins twice as
+     large.
+
+Test of the analysis on synthetic surfaces (Metropolis samples of a known F in 49 windows like these, `k1`/`k2` as
+above; the samples per window are decorrelated ones):
+
+| Surface | Samples per window | Checks passed | Depth (bootstrap) |
+|---|---|---|---|
+| basin 0.55 kcal/mol deep | ~70 (two random seeds) | 5 and 5 of 5 | 0.80 ± 0.15, 0.58 ± 0.16 |
+| basin 0.55 kcal/mol deep | ~130 | 5 of 5 | 0.60 ± 0.13 |
+| no basin | ~70 (two random seeds) | 0 and 2 of 5 | basins in 40 % and 78 % of the resamplings, up to 0.58 and 0.38 |
+| no basin | ~130 | 2 of 5 | basins in 58 % of the resamplings, up to 0.18 |
+
+With no basin, noise alone made one in many resamplings, and in one test also on the full map (0.01 kcal/mol deep).
+None of these passed all five checks. Depths below ~0.5 kcal/mol need more than ~70 decorrelated samples per window.
+The trajectories without restraints left the 0.55-kcal/mol basin of the test surface as well (a barrier of about
+1 kT); staying for many ps would point to a barrier of several kT, leaving says little.
+
+Checked locally:
+- With a fake QM force that fails the SCF at random (2 %), the run retried every failed step. Its sample times stayed
+  evenly spaced.
+- A rerun with a longer `--prod-ps` continued the windows, and a third run skipped them.
+- With the real CPU build of MOPAC, 30 steps of one window took 2.1 s per step (QM–MM PME on the CPU) with no SCF
+  failures.
+
+Not yet run on a GPU. `colab/enzyme_umbrella_colab.ipynb` runs the scan for one seed, plans with `--local 5`, runs
+the windows in four processes and analyses them. The only timing so far is 0.027 s per 0.5-fs step of trypsin–BPTI
+QM/MM dynamics on an A100 with one process (`--tolerance 0.001`). At that rate ~30 windows and 4 free trajectories of
+12 ps each take about 6 h; how much four processes gain is not measured.
+
 ## Validation
 
 - QM water + TIP3P water (point charges): all gradient components on the QM atoms and the MM charges agree

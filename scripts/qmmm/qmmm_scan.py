@@ -53,7 +53,8 @@ QM heat of formation (kcal/mol), the largest force on a moving atom and on a QM 
 kJ/mol/nm), whether the minimization converged (conv), the number of QM/MM evaluations, of SCFs that did not
 converge (scf_fail) and of line searches that kept no step (no_step), the minimizer's time, with --hessian the number
 of imaginary frequencies and the three lowest (n_imag, freq1-3, cm-1, imaginary as negative), and the watched
-distances; and scan_frames.pdb, the residues within 5 A of the QM region, one model per window. Every energy belongs
+distances; scan_frames.pdb, the residues within 5 A of the QM region, one model per window; and with --save-states
+scan_states.npz, the whole system at every window, from which qmmm_umbrella.py starts its windows. Every energy belongs
 to one minimized structure (no sampling, no entropy, no zero-point energy): this is a potential-energy profile along
 one path, not a free-energy profile. Differences between the forward and the backward scan show where
 the path depends on its history.
@@ -61,6 +62,7 @@ the path depends on its history.
 
 import argparse
 import hashlib
+import json
 import os
 import random
 import sys
@@ -81,6 +83,73 @@ def dot(a, b):
     them among its threads and adds the parts in an order set by how many there are (OMP_NUM_THREADS): for 140 000
     numbers, the last digits of OpenBLAS 0.3.34's result changed from 1 to 2, 4 and 8 threads in a local test"""
     return float(np.sum(np.multiply(a, b)))
+
+
+def platform(name, precision):
+    """the OpenMM platform and its properties: on CUDA the given precision and deterministic forces"""
+    plat = mm.Platform.getPlatformByName(name)
+    props = {"Precision": precision} if name == "CUDA" else {}
+    if "DeterministicForces" in plat.getPropertyNames():
+        props["DeterministicForces"] = "true"        # the same seed gives the same trajectory
+    return plat, props
+
+
+def build(pdb_path, variants_text, padding):
+    """the system every replica shares: the protein residues of the PDB file with hydrogens (protonation states from
+    variants_text, e.g. E:57=HID), in a box of TIP3P water with padding (nm) and ions; returns the force field, the
+    topology and the positions.  Modeller places hydrogens and ions at random and minimizes the hydrogens on the
+    default platform, which is not deterministic on a GPU: seeded and on the Reference platform, the same system for
+    every --seed and every run"""
+    ff = app.ForceField("amber14-all.xml", "amber14/tip3p.xml")
+    pdb = app.PDBFile(pdb_path)
+    mod = app.Modeller(pdb.topology, pdb.positions)
+    mod.delete([r for r in mod.topology.residues() if r.name not in PROTEIN])
+    mod.delete([x for x in mod.topology.atoms() if x.element is not None and x.element.symbol == "H"])
+    variants = None
+    if variants_text:
+        want = {}
+        for item in variants_text.split(","):
+            spec, name = item.split("=")
+            f = spec.split(":")
+            want[(f[0], f[1]) if len(f) == 2 else (None, f[0])] = name.strip()
+        variants = [next((v for k, v in want.items() if residue_matches(r, k)), None)
+                    for r in mod.topology.residues()]
+    random.seed(0)
+    mod.addHydrogens(ff, pH=7.0, variants=variants, platform=mm.Platform.getPlatformByName("Reference"))
+    mod.addSolvent(ff, padding=padding * u.nanometer, neutralize=True)
+    return ff, mod.topology, mod.positions
+
+
+def digest(p):
+    """the first 12 hex digits of the SHA-1 of the positions (nm, float64): equal digits, the same structure"""
+    if u.is_quantity(p):
+        p = p.value_in_unit(u.nanometer)
+    return hashlib.sha1(np.ascontiguousarray(p, dtype=np.float64)).hexdigest()[:12]
+
+
+def qm_atoms(top, spec):
+    """the atoms of the QM region named as in --qm-residues (":sc", the side chain only)"""
+    wanted = parse_residues(spec)
+    return [x.index for x in top.atoms() for s, sc in wanted
+            if residue_matches(x.residue, s) and not (sc and x.name in BACKBONE)]
+
+
+def coordinate(top, text):
+    """the atoms of a scan coordinate: "A-B", a distance, or "A-B-C", d(A,B) - d(B,C)"""
+    return [find_atom(top, s) for s in text.split("-")]
+
+
+def restraint(c, n):
+    """a harmonic restraint on coordinate c (atoms), with global parameters k_c<n> and r0_c<n> (nm units), in force
+    group 30"""
+    expr = "distance(p1,p2)" if len(c) == 2 else "distance(p1,p2)-distance(p2,p3)"
+    rest = mm.CustomCompoundBondForce(len(c), f"0.5*k_c{n}*({expr}-r0_c{n})^2")
+    rest.addGlobalParameter(f"k_c{n}", 0.0)
+    rest.addGlobalParameter(f"r0_c{n}", 0.0)
+    rest.addBond(c, [])
+    rest.setUsesPeriodicBoundaryConditions(True)
+    rest.setForceGroup(30)
+    return rest
 
 
 def minimize(evaluate, restart, x, iters, fmax, max_step, focus, memory=10, rise=0.1, patience=300, note=None, rms=0.0):
@@ -216,6 +285,8 @@ def main():
     ap.add_argument("--release-iter", type=int, default=20000, help="most minimizer iterations of each --release")
     ap.add_argument("--hessian", action="store_true", help="frequencies of the QM atoms at each structure minimized "
                     "without restraints")
+    ap.add_argument("--save-states", action="store_true", help="write the positions of every window, the whole system, "
+                    "to <out>_states.npz (the starting structures of qmmm_umbrella.py)")
     ap.add_argument("--watch", default="", help="distances to report, e.g. E:195:HG-E:57:NE2")
     ap.add_argument("--free-radius", type=float, default=10.0, help="residues within this distance (A) of the QM "
                     "region move; the others are fixed")
@@ -236,38 +307,10 @@ def main():
     ap.add_argument("--out", default="scan")
     a = ap.parse_args()
 
-    plat = mm.Platform.getPlatformByName(a.platform)
-    props = {"Precision": a.precision} if a.platform == "CUDA" else {}
-    if "DeterministicForces" in plat.getPropertyNames():
-        props["DeterministicForces"] = "true"        # the same seed gives the same trajectory
-    ff = app.ForceField("amber14-all.xml", "amber14/tip3p.xml")
-    pdb = app.PDBFile(a.pdb)
-    mod = app.Modeller(pdb.topology, pdb.positions)
-    mod.delete([r for r in mod.topology.residues() if r.name not in PROTEIN])
-    mod.delete([x for x in mod.topology.atoms() if x.element is not None and x.element.symbol == "H"])
-    variants = None
-    if a.variants:
-        want = {}
-        for item in a.variants.split(","):
-            spec, name = item.split("=")
-            f = spec.split(":")
-            want[(f[0], f[1]) if len(f) == 2 else (None, f[0])] = name.strip()
-        variants = [next((v for k, v in want.items() if residue_matches(r, k)), None)
-                    for r in mod.topology.residues()]
-    # Modeller places hydrogens and ions at random and minimizes the hydrogens on the default platform, which is not
-    # deterministic on a GPU: seeded and on the Reference platform, the same system for every --seed
-    random.seed(0)
-    mod.addHydrogens(ff, pH=7.0, variants=variants, platform=mm.Platform.getPlatformByName("Reference"))
-    mod.addSolvent(ff, padding=a.padding * u.nanometer, neutralize=True)
-    top, pos = mod.topology, mod.positions
+    plat, props = platform(a.platform, a.precision)
+    ff, top, pos = build(a.pdb, a.variants, a.padding)
     print(f"system: {top.getNumAtoms()} atoms, box {top.getPeriodicBoxVectors()[0][0].value_in_unit(u.angstrom):.1f} A",
           flush=True)
-
-    def digest(p):
-        """the first 12 hex digits of the SHA-1 of the positions (nm, float64): equal digits, the same structure"""
-        if u.is_quantity(p):
-            p = p.value_in_unit(u.nanometer)
-        return hashlib.sha1(np.ascontiguousarray(p, dtype=np.float64)).hexdigest()[:12]
 
     def make_system(flexible=False):
         if flexible:            # for the minimizations: no constraints, so that the forces vanish at a minimum
@@ -372,9 +415,7 @@ def main():
     del mmc, md
 
     # QM region and restraint
-    wanted = parse_residues(a.qm_residues)
-    qm = [x.index for x in top.atoms() for spec, sc in wanted
-          if residue_matches(x.residue, spec) and not (sc and x.name in BACKBONE)]
+    qm = qm_atoms(top, a.qm_residues)
     system = make_system(flexible=True)
     nb = [f for f in system.getForces() if isinstance(f, mm.NonbondedForce)][0]
     qcharge = a.qm_charge
@@ -384,18 +425,9 @@ def main():
     QMG, MMG = {28}, set(range(32)) - {28}              # force groups: MOPAC; OpenMM (MM and the scan restraints)
     next(f for f in system.getForces() if f.getName() == "MOPAC QM/MM").setForceGroup(28)
     print(f"QM region: {len(qm)} atoms + {len(qmmm.region.links)} link atoms, charge {qcharge}", flush=True)
-    coords = [[find_atom(top, s) for s in a.scan.split("-")]]
-    if a.scan2:
-        coords.append([find_atom(top, s) for s in a.scan2.split("-")])
+    coords = [coordinate(top, a.scan)] + ([coordinate(top, a.scan2)] if a.scan2 else [])
     for n, c in enumerate(coords):
-        expr = "distance(p1,p2)" if len(c) == 2 else "distance(p1,p2)-distance(p2,p3)"
-        rest = mm.CustomCompoundBondForce(len(c), f"0.5*k_c{n}*({expr}-r0_c{n})^2")
-        rest.addGlobalParameter(f"k_c{n}", 0.0)
-        rest.addGlobalParameter(f"r0_c{n}", 0.0)
-        rest.addBond(c, [])
-        rest.setUsesPeriodicBoundaryConditions(True)
-        rest.setForceGroup(30)
-        system.addForce(rest)
+        system.addForce(restraint(c, n))
     # the residues away from the active site stay fixed (the minimizer moves only these)
     xa = np.array(x0.value_in_unit(u.angstrom))
     dmin = np.full(top.getNumAtoms(), np.inf)
@@ -426,7 +458,7 @@ def main():
     def value(x, c):
         return dist(x, c[0], c[1]) if len(c) == 2 else dist(x, c[0], c[1]) - dist(x, c[1], c[2])
 
-    rows = []
+    rows, states = [], {}
 
     def computed(**kw):
         """sim.context.getState, the SCF started afresh once where it did not converge (for the structures the
@@ -574,6 +606,8 @@ def main():
                    no_step=float(misses), seconds=time.perf_counter() - t1)
         app.PDBFile.writeModel(sub.topology, st.getPositions(asNumpy=True)[keep], frames, modelIndex=len(rows) + 1,
                                keepIds=True)
+        if a.save_states:
+            states[label] = st.getPositions(asNumpy=True).value_in_unit(u.nanometer).astype(np.float32)
         nu = frequencies() if a.hessian and targets is None else np.full(3, np.nan)
         row.update(n_imag=float(np.sum(nu < 0)) if a.hessian and targets is None else float("nan"),
                    freq1=nu[0], freq2=nu[1], freq3=nu[2], **{w[2]: dist(x, w[0], w[1]) for w in watch})
@@ -641,6 +675,12 @@ def main():
             window(f"r_{pts[p]['window']}", None, a.release_iter)
     app.PDBFile.writeFooter(sub.topology, frames)
     frames.close()
+    if a.save_states:
+        # _x0: the structure the QM/MM force was set up on (its link atoms keep their bond-length ratios); _meta: the
+        # options, to build the same system again
+        meta = dict(args=vars(a), atoms=top.getNumAtoms(), built=digest(pos))
+        np.savez(f"{a.out}_states.npz", _x0=np.asarray(x0.value_in_unit(u.nanometer)), _meta=np.array(json.dumps(meta)),
+                 **states)
     write_rows(f"{a.out}.csv")
     if os.path.exists(f"{a.out}_partial.csv"):
         os.remove(f"{a.out}_partial.csv")
