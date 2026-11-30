@@ -39,11 +39,13 @@ is repeated downhill, then from the energy and forces of the current structure c
 the log.
 --probe N checks at the reactant and at the first N windows that do not converge whether the energy agrees with the
 forces (scan_probe.csv), and times at the reactant the QM/MM part with and without the switched bonds of HB-SMOOTH
-(which put the H-bond and dispersion corrections on the CPU). The hydrogens and ions are placed with the same random numbers for every --seed and the
-hydrogens minimized on OpenMM's Reference platform, so that all replicas solvate the same system, and on CUDA the
-forces are computed deterministically. The same --seed has not given the same MM equilibration all the same (the test
-and the first replica of the Colab runs at 3b1b0e3b and 8e19b5f9): the log gives a digest of the positions after each
-step of the MM preparation, to show where two runs part.
+(which put the H-bond and dispersion corrections on the CPU), and repeats the MM preparation's steps in new contexts.
+The hydrogens and ions are placed with the same random numbers for every --seed and the hydrogens minimized on
+OpenMM's Reference platform, so that all replicas solvate the same system, and on CUDA the forces are computed
+deterministically.  The MM minimizations use minimize too (mm_minimize), not OpenMM's minimizer, whose L-BFGS on CUDA
+is not deterministic: with it the same --seed did not give the same MM equilibration (the test and the first replica of
+the Colab runs at 3b1b0e3b, 8e19b5f9 and d6a5cdb1).  The log gives a digest of the positions after each step of the MM
+preparation, to show whether two runs part there.
 
 Writes scan.csv, one row per window: the restraint target and the value reached (target, d; target2, d2 for the second
 coordinate), the potential energy without the restraints (kJ/mol, MM + QM/MM), the energy of the scan restraints, the
@@ -74,7 +76,14 @@ from openmm_mopac import add_qmmm  # noqa: E402
 from run_qmmm_md import PROTEIN, BACKBONE, parse_residues, residue_matches, find_atom  # noqa: E402
 
 
-def minimize(evaluate, restart, x, iters, fmax, max_step, focus, memory=10, rise=0.1, patience=300, note=None):
+def dot(a, b):
+    """the sum of a * b, added pairwise in a fixed order (numpy's sum).  np.dot hands long vectors to BLAS, which splits
+    them among its threads and adds the parts in an order set by how many there are (OMP_NUM_THREADS): for 140 000
+    numbers, the last digits of OpenBLAS 0.3.34's result changed from 1 to 2, 4 and 8 threads in a local test"""
+    return float(np.sum(np.multiply(a, b)))
+
+
+def minimize(evaluate, restart, x, iters, fmax, max_step, focus, memory=10, rise=0.1, patience=300, note=None, rms=0.0):
     """L-BFGS on the positions x (n, 3; nm), every step scaled down so that no atom moves more than max_step (nm).
     OpenMM's minimizer starts every call with a step of 1 nm over all the coordinates together, along the gradient:
     with most of the force on a few QM atoms, one of them can land Angstroms away, where the SCF may not converge.
@@ -93,8 +102,9 @@ def minimize(evaluate, restart, x, iters, fmax, max_step, focus, memory=10, rise
     gradients (HB-SMOOTH switches those bonds now; docs/QMMM_OPENMM.md).  Starting the SCF afresh there instead, from
     the Lewis structure, did not converge in the middle of a proton transfer.  note(text), if given, gets the trials
     of every search that kept no step and the change of the energy of x.  Stops
-    when the largest force is below fmax; when no step is kept after that, or the largest force has not reached a new
-    low in patience iterations, converged then if the atoms in focus are below fmax; or after iters iterations.
+    when the largest force is below fmax, or the root-mean-square force on an atom below rms (OpenMM's criterion); when
+    no step is kept after that, or the largest force has not reached a new low in patience iterations, converged then if
+    the atoms in focus are below fmax; or after iters iterations.
     Returns x, the largest force, the largest on the focus atoms, whether it converged, the number of SCFs that did not
     converge and the number of searches that kept no step."""
     fails, misses = 0, 0
@@ -112,24 +122,25 @@ def minimize(evaluate, restart, x, iters, fmax, max_step, focus, memory=10, rise
         if f.max() < low:
             low, it_low = f.max(), it
         stalled = stalled or it - it_low > patience
-        if f.max() < fmax or stalled or it >= iters:
-            return (x, f.max(), f[focus].max(), bool(f.max() < fmax or (stalled and f[focus].max() < fmax)), fails,
-                    misses)
+        low_rms = np.sqrt(np.mean(f ** 2)) < rms
+        if f.max() < fmax or low_rms or stalled or it >= iters:
+            return (x, f.max(), f[focus].max(), bool(f.max() < fmax or low_rms or (stalled and f[focus].max() < fmax)),
+                    fails, misses)
         # direction: two-loop recursion (Nocedal and Wright, algorithm 7.4)
         q = g.ravel().copy()
         alpha = []
         for s, y, rho in reversed(mem):
-            alpha.append(rho * s.dot(q))
+            alpha.append(rho * dot(s, q))
             q -= alpha[-1] * y
-        q *= mem[-1][0].dot(mem[-1][1]) / mem[-1][1].dot(mem[-1][1]) if mem else 1e-5    # 1e5 kJ/mol/nm^2, a bond
+        q *= dot(mem[-1][0], mem[-1][1]) / dot(mem[-1][1], mem[-1][1]) if mem else 1e-5    # 1e5 kJ/mol/nm^2, a bond
         for (s, y, rho), al in zip(mem, reversed(alpha)):
-            q += (al - rho * y.dot(q)) * s
+            q += (al - rho * dot(y, q)) * s
         p = -q.reshape(x.shape)
-        if p.ravel().dot(g.ravel()) >= 0:   # not downhill: steepest descent
+        if dot(p, g) >= 0:                  # not downhill: steepest descent
             mem = []
             p = -1e-5 * g
         p *= min(1.0, max_step / np.linalg.norm(p, axis=1).max())
-        slope = p.ravel().dot(g.ravel())    # < 0
+        slope = dot(p, g)                   # < 0
         t, kept, trials = 1.0, False, []
         for _ in range(12):
             eg = evaluate(x + t * p)
@@ -138,7 +149,7 @@ def minimize(evaluate, restart, x, iters, fmax, max_step, focus, memory=10, rise
                 restart(x)
                 t *= 0.25
                 continue
-            d1 = eg[1].ravel().dot(p.ravel())
+            d1 = dot(eg[1], p)
             trials.append((t, eg[0] - e, d1 / -slope))
             if d1 <= -0.9 * slope and eg[0] <= e + rise:
                 kept = True
@@ -172,8 +183,8 @@ def minimize(evaluate, restart, x, iters, fmax, max_step, focus, memory=10, rise
             continue
         redone = False
         s, y = (t * p).ravel(), (eg[1] - g).ravel()
-        if s.dot(y) > 1e-10:
-            mem = (mem + [(s, y, 1.0 / s.dot(y))])[-memory:]
+        if dot(s, y) > 1e-10:
+            mem = (mem + [(s, y, 1.0 / dot(s, y))])[-memory:]
         x, (e, g) = x + t * p, eg
         it += 1
 
@@ -254,7 +265,9 @@ def main():
 
     def digest(p):
         """the first 12 hex digits of the SHA-1 of the positions (nm, float64): equal digits, the same structure"""
-        return hashlib.sha1(np.ascontiguousarray(p.value_in_unit(u.nanometer), dtype=np.float64)).hexdigest()[:12]
+        if u.is_quantity(p):
+            p = p.value_in_unit(u.nanometer)
+        return hashlib.sha1(np.ascontiguousarray(p, dtype=np.float64)).hexdigest()[:12]
 
     def make_system(flexible=False):
         if flexible:            # for the minimizations: no constraints, so that the forces vanish at a minimum
@@ -265,79 +278,98 @@ def main():
 
     kjnm = u.kilojoule_per_mole / u.nanometer
 
-    def relax(context, iters):
-        """MM only: OpenMM's L-BFGS in pieces of 250 iterations until the largest force is below --fmax, or until the
-        energy stops going down (by less than 1e-3 kJ/mol over two pieces: the MM energy in single or mixed precision
-        is not smoother than that), at most iters iterations.  Returns the largest force (kJ/mol/nm)."""
-        done, e_last, flat = 0, np.inf, 0
-        while True:
-            n = min(250, iters - done)
-            mm.LocalEnergyMinimizer.minimize(context, 0.1 * a.fmax / np.sqrt(3), n)
-            done += n
+    def positions(context):
+        return context.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer)
+
+    def mm_minimize(context, iters, rms=0.0):
+        """MM only: minimize above over all the atoms, on the forces of the platform, until the largest force is below
+        --fmax (or the root-mean-square force on an atom below rms) or has not reached a new low in 2000 iterations, at
+        most iters iterations.  The largest force over the whole box goes down unevenly: from the built trypsin-BPTI,
+        on OpenCL, it reached new lows up to 900 evaluations apart (177 kJ/mol/nm after 1000 evaluations, 21.5 after
+        5000) and rose by hundreds in between.  Not OpenMM's minimizer: on CUDA it adds up the dot products of its
+        L-BFGS with atomic additions of floating-point numbers, in no fixed order (CommonMinimizeKernel), and in the
+        A100 run at d6a5cdb1 two minimizations of one structure ended on different positions, while the forces at one
+        structure and 1 ps of MD from one came out the same both times.  The steps are kept on the forces alone (no
+        limit on the rise of the energy): the energy is not added up in a fixed order either, and on OpenCL (a Mac) two
+        contexts gave the built structure energies 0.02 and 0.07 kJ/mol apart, in two tests, with the same forces.
+        Returns the largest and the root-mean-square force (kJ/mol/nm), whether it converged and the number of
+        evaluations."""
+        x, calls = positions(context), [0]
+
+        def evaluate(y):
+            calls[0] += 1
+            context.setPositions(y)
             st = context.getState(getEnergy=True, getForces=True)
-            fm = float(np.linalg.norm(st.getForces(asNumpy=True).value_in_unit(kjnm), axis=1).max())
-            e = st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
-            flat = flat + 1 if e > e_last - 1e-3 else 0
-            if fm < a.fmax or flat >= 2 or done >= iters:
-                return fm, fm < a.fmax or flat >= 2
-            e_last = min(e, e_last)
+            return (st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole),
+                    -st.getForces(asNumpy=True).value_in_unit(kjnm))
+
+        x, fm, _, ok, _, _ = minimize(evaluate, None, x, iters, a.fmax, a.max_step / 10.0, slice(None), rise=np.inf,
+                                      patience=2000, rms=rms)
+        context.setPositions(x)
+        f = context.getState(getForces=True).getForces(asNumpy=True).value_in_unit(kjnm)
+        return fm, float(np.sqrt(np.mean(np.sum(f ** 2, axis=1)))), ok, calls[0]
+
+    def equilibrate(x, steps):
+        """MD with HBonds constraints from x (nm), velocities and Langevin noise from --seed; returns the context"""
+        integ = mm.LangevinMiddleIntegrator(a.temperature * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds)
+        integ.setRandomNumberSeed(a.seed)
+        md = mm.Context(make_system(), integ, plat, props)
+        md.setPositions(x)
+        md.applyConstraints(1e-5)
+        md.setVelocitiesToTemperature(a.temperature * u.kelvin, a.seed)
+        integ.step(steps)
+        return md
 
     if a.probe:
-        # is the MM preparation deterministic on this platform?  In two contexts: energy and forces at the built
-        # structure, OpenMM's minimizer from it, then 1 ps of MD from the same minimized structure and seed
+        # is the MM preparation deterministic on this platform?  Twice, in new contexts: energy and forces at the built
+        # structure, 500 iterations of mm_minimize from it, then 1 ps of MD from the first of the two minimized
         t0, rep = time.perf_counter(), []
         for _ in range(2):
-            integ = mm.LangevinMiddleIntegrator(a.temperature * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds)
-            integ.setRandomNumberSeed(a.seed)
-            s2 = app.Simulation(top, make_system(), integ, plat, props)
-            s2.context.setPositions(pos)
-            st = s2.context.getState(getEnergy=True, getForces=True)
-            r = [f"{st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole):.6f}",
+            c1 = mm.Context(make_system(flexible=True), mm.VerletIntegrator(0.001), plat, props)
+            c1.setPositions(pos)
+            st = c1.getState(getEnergy=True, getForces=True)
+            r = [repr(st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)),
                  hashlib.sha1(np.ascontiguousarray(st.getForces(asNumpy=True).value_in_unit(kjnm))).hexdigest()[:12]]
-            s2.minimizeEnergy()
-            xmin = s2.context.getState(getPositions=True).getPositions(asNumpy=True)
+            mm_minimize(c1, 500)
+            xmin = positions(c1)
             r.append(digest(xmin))
-            s2.context.setPositions(rep[0][3] if rep else xmin)
-            s2.context.setVelocitiesToTemperature(a.temperature * u.kelvin, a.seed)
-            s2.step(500)
-            r += [xmin, digest(s2.context.getState(getPositions=True).getPositions(asNumpy=True))]
+            md = equilibrate(rep[0][3] if rep else xmin, 500)
+            r += [xmin, digest(positions(md))]
             rep.append(r)
-            del s2
-        print("probe MM preparation, twice: energy at the built structure {} / {} kJ/mol, forces {} / {}; minimized {} "
-              "/ {}; 1 ps of MD from the first minimized structure {} / {} ({:.0f} s)".format(
-                  rep[0][0], rep[1][0], rep[0][1], rep[1][1], rep[0][2], rep[1][2], rep[0][4], rep[1][4],
-                  time.perf_counter() - t0), flush=True)
+            del c1, md
+        print("probe MM preparation, twice: energy at the built structure {} / {} kJ/mol, forces {} / {}; 500 "
+              "iterations of the minimizer {} / {}; 1 ps of MD from the first minimized structure {} / {} ({:.0f} s)"
+              .format(rep[0][0], rep[1][0], rep[0][1], rep[1][1], rep[0][2], rep[1][2], rep[0][4], rep[1][4],
+                      time.perf_counter() - t0), flush=True)
 
-    # MM equilibration, as run_qmmm_md.py
+    # MM preparation: minimized, equilibrated as run_qmmm_md.py, minimized again (flexible bonds both times) so that
+    # the atoms fixed below sit at a minimum of their energy
     t0 = time.perf_counter()
-    integ = mm.LangevinMiddleIntegrator(a.temperature * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds)
-    integ.setRandomNumberSeed(a.seed)
-    sim = app.Simulation(top, make_system(), integ, plat, props)
-    sim.context.setPositions(pos)
-    sim.minimizeEnergy()
-    dig = [digest(pos),
-           digest(sim.context.getState(getPositions=True).getPositions(asNumpy=True))]
-    sim.context.setVelocitiesToTemperature(a.temperature * u.kelvin, a.seed)
-    sim.step(int(a.mm_equil_ps * 500))
+    mmc = mm.Context(make_system(flexible=True), mm.VerletIntegrator(0.001), plat, props)
+    mmc.setPositions(pos)
+    f, frms, ok, n = mm_minimize(mmc, a.min_iter_start, rms=10.0)     # where Simulation.minimizeEnergy() stopped
+    dig = [digest(pos), digest(positions(mmc))]
+    print(f"MM minimization of the built structure (flexible bonds): largest force {f:.1f} kJ/mol/nm, root mean "
+          f"square {frms:.2f}, {n} evaluations, {time.perf_counter() - t0:.1f} s" + ("" if ok else " NOT CONVERGED"),
+          flush=True)
+    t0 = time.perf_counter()
+    md = equilibrate(positions(mmc), int(a.mm_equil_ps * 500))
     print(f"MM equilibration {a.mm_equil_ps} ps: {time.perf_counter() - t0:.1f} s (deterministic forces: "
           f"{props.get('DeterministicForces', 'false')})", flush=True)
-    # minimize the whole system with MM, so that the atoms fixed below sit at a minimum of their energy
     t0 = time.perf_counter()
-    xeq = sim.context.getState(getPositions=True).getPositions()
-    dig.append(digest(sim.context.getState(getPositions=True).getPositions(asNumpy=True)))
-    mmsim = app.Simulation(top, make_system(flexible=True), mm.VerletIntegrator(0.5 * u.femtoseconds), plat, props)
-    mmsim.context.setPositions(xeq)
-    e1 = mmsim.context.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
-    f, ok = relax(mmsim.context, a.min_iter_start)
-    st = mmsim.context.getState(getEnergy=True, getPositions=True, enforcePeriodicBox=False)
+    dig.append(digest(positions(md)))
+    mmc.setPositions(positions(md))
+    e1 = mmc.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+    f, frms, ok, n = mm_minimize(mmc, a.min_iter_start)
+    st = mmc.getState(getEnergy=True, getPositions=True, enforcePeriodicBox=False)
     x0 = st.getPositions()
     print(f"MM minimization (flexible bonds): {st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole) - e1:.3f} "
-          f"kJ/mol, largest force {f:.1f} kJ/mol/nm, {time.perf_counter() - t0:.1f} s" + ("" if ok else
-          " NOT CONVERGED"), flush=True)
+          f"kJ/mol, largest force {f:.1f} kJ/mol/nm, root mean square {frms:.2f}, {n} evaluations, "
+          f"{time.perf_counter() - t0:.1f} s" + ("" if ok else " NOT CONVERGED"), flush=True)
     dig.append(digest(st.getPositions(asNumpy=True)))
     print("MM preparation, digests of the positions: built {}, minimized {}, equilibrated {}, minimized again {}"
           .format(*dig), flush=True)
-    del mmsim, sim
+    del mmc, md
 
     # QM region and restraint
     wanted = parse_residues(a.qm_residues)

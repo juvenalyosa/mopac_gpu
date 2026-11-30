@@ -697,7 +697,10 @@ session and steps of at most 0.01 A for any atom: the change of the heat over ea
 the gradient to at most 0.009–0.016 kcal/mol per replica, and to 1.1·10⁻⁴ in the 15 steps above 0.005 when repeated at
 0.001 A (the curvature of the switches, not steps); with `MOPAC_HB_SMOOTH_BONDS=0`, replica 5 alone had 26 steps where the two
 differed by more than 0.005 kcal/mol, up to 1.04 (0.95 of it in the H-bond term). Across the new switch the gradient agrees with central
-differences to 0.011 kcal/(mol A).
+differences to 0.011 kcal/(mol A). With that (commit d6a5cdb1, an A100) all 717 windows of five maps and the 18 of the
+test converged, no SCF failed and every line search kept a step. At the test's reactant the QM/MM part took 13.1 ms
+per evaluation with these two corrections on the CPU and 13.0 ms with them on the GPU (`MOPAC_HB_SMOOTH_BONDS=0`; 20
+evaluations each).
 
 OpenMM's `Modeller` places the hydrogens it adds and the ions with Python's random numbers, and minimizes the
 hydrogens on the default platform, which is not deterministic on a GPU or on the multithreaded CPU platform: the
@@ -705,13 +708,34 @@ short test and replica 1 of the A100 run, both seed 1, had 46 583 and 46 658 ato
 numbers, the same for every `--seed`, and minimizes the hydrogens on the Reference platform, so that all replicas
 solvate the same system (two builds of trypsin-BPTI on a Mac then gave the same coordinates; seeded but on the CPU or
 OpenCL platform, 36 596 and 36 599 atoms). On CUDA the forces are computed deterministically
-(`DeterministicForces`). The same `--seed` has not given the same MM equilibration all the same: in the L4 run at
-3b1b0e3b and the T4 run at 8e19b5f9, the test and replica 1 (both seed 1) built the same system, but their MM
-minimizations after the equilibration lowered the energy by amounts 581 and 566 kJ/mol apart (over the five seeds of
-the T4 run, 1 956 kJ/mol), and the reactant's OG–C came out at 2.347 and 2.416 A on the T4. Where they part is not known yet: the log now gives a digest of the positions after
-each step of the MM preparation, and `--probe` computes the energy and forces at the built structure, runs OpenMM's
-minimizer and 1 ps of MD twice, in two contexts, and compares them. An earlier observation, the same seeds giving
-reactants 0.01–0.11 A apart in the OG–C distance on an L4, was made with neither seeding nor deterministic forces.
+(`DeterministicForces`). With OpenMM's minimizer the same `--seed` still did not give the same MM equilibration: in the
+L4 run at 3b1b0e3b, the T4 run at 8e19b5f9 and the A100 run at d6a5cdb1, the test and replica 1 (both seed 1) built
+the same system, but their reactants' OG–C came out at 2.347 and 2.416 A on the T4 and at 2.367 and 2.353 A on the
+A100. On the A100 the log's digests of the positions showed where: the same built structure, different structures
+after the first MM minimization. `--probe` then did each step twice, in new contexts: the energy (to the 10⁻⁶ kJ/mol it printed) and
+the forces at the built structure came out the same, and so did 1 ps of MD from one structure, but OpenMM's minimizer, run twice from the
+built structure, ended at two different structures. Its L-BFGS on CUDA (`CommonMinimizeKernel`, OpenMM 8.6) adds up
+its dot products with atomic additions of floating-point numbers, whose order is not fixed.
+
+The MM minimizations now use the script's own L-BFGS on OpenMM's forces (`mm_minimize`), with two changes that make
+the same forces give the same steps. Its dot products are added in a fixed order: `np.dot` hands long vectors to BLAS,
+which splits them among its threads, and for 140 000 numbers OpenBLAS 0.3.34 gave other last digits with 1, 2, 4 and 8
+threads. And its steps are kept on the forces alone, since the energy is not added up in a fixed order either: on
+OpenCL (a Mac), two contexts gave the built structure energies 0.02 and 0.07 kJ/mol apart, in two tests, with the
+same forces. Before the MD it
+stops where `Simulation.minimizeEnergy()` did, at a root-mean-square force on the atoms below 10 kJ/mol/nm (OpenMM
+stops when the norm of the gradient is below its tolerance times the square root of the number of atoms). After the MD
+it runs until the largest force is below `--fmax`, or has not reached a new low in 2000 iterations: over the whole box
+that force goes down unevenly (from the built structure, on OpenCL, new lows up to 900 evaluations apart, 21.5
+kJ/mol/nm after 5000). On OpenCL, which gives the same forces twice but not the same energy, two processes with the same
+seed, one of them with `--probe`, gave the same digests at every step of the preparation, the same numbers of
+evaluations and the same forces, with energies up to 0.04 kJ/mol apart (twice, the second time with the code as it is
+now; 1 ps of MD and at most 3000 iterations after it). The QM/MM
+minimizations after that are not deterministic to the last digit: the MOZYME SCF on the GPU rotates the orbitals in
+parallel, in an order set by timing, so that two runs of one input differ at the level of the SCF criterion (wiki,
+Running on the GPU). The notebook shows how far apart the reactants of the test and of replica 1 come out.
+An earlier observation, the same seeds giving reactants 0.01–0.11 A apart in the OG–C distance on an L4, was made
+with neither seeding nor deterministic forces.
 
 `scan.csv` gives, per window, the targets and the values reached, the energy without the restraints, the QM heat, the
 forces left, the number of QM/MM evaluations, of SCFs that did not converge and of line searches that kept no step,
