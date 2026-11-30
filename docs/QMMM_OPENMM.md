@@ -730,10 +730,15 @@ that force goes down unevenly (from the built structure, on OpenCL, new lows up 
 kJ/mol/nm after 5000). On OpenCL, which gives the same forces twice but not the same energy, two processes with the same
 seed, one of them with `--probe`, gave the same digests at every step of the preparation, the same numbers of
 evaluations and the same forces, with energies up to 0.04 kJ/mol apart (twice, the second time with the code as it is
-now; 1 ps of MD and at most 3000 iterations after it). The QM/MM
-minimizations after that are not deterministic to the last digit: the MOZYME SCF on the GPU rotates the orbitals in
-parallel, in an order set by timing, so that two runs of one input differ at the level of the SCF criterion (wiki,
-Running on the GPU). The notebook shows how far apart the reactants of the test and of replica 1 come out.
+now; 1 ps of MD and at most 3000 iterations after it). On CUDA (an L4, commit a5569b79) the test and replica 1 gave
+the same digests at all four steps, the same energy after the second minimization (−196 103.917 kJ/mol) and the same
+numbers of evaluations (622 and 3781); the preparation took 1.6 min for the test alone and 2.4–3.1 min per replica
+with five running at once. The QM/MM minimizations after that are not deterministic to the last digit: the MOZYME SCF
+on the GPU rotates the orbitals in parallel, in an order set by timing, so that two runs of one input differ at the
+level of the SCF criterion (wiki, Running on the GPU). On that L4 the QM/MM reactants of the test and of replica 1
+differed by 0.08 kJ/mol in total energy and by at most 0.021 A in the active site, after 131 and 136 evaluations; at
+the test's reactant, the forces of a fresh MOPAC session differed from those of the running one by up to 2.0
+kJ/mol/nm, the energies by 3·10⁻⁶ kJ/mol. The notebook prints these differences.
 An earlier observation, the same seeds giving reactants 0.01–0.11 A apart in the OG–C distance on an L4, was made
 with neither seeding nor deterministic forces.
 
