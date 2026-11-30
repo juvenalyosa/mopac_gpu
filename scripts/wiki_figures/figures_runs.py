@@ -1320,7 +1320,7 @@ def ex54(theme, ctx):
     return fig
 
 
-ENZ = "enzyme_scan_l4_db2e4ad4"  # results of colab/enzyme_scan_colab.ipynb (an L4 GPU), unzipped in <ext>
+ENZ = "enzyme_scan_l4_a5569b79"  # results of colab/enzyme_scan_colab.ipynb (an L4 GPU), unzipped in <ext>
 
 
 def scan_rows(ctx, seed):
@@ -1357,15 +1357,28 @@ def lowest_path(g, start, goal):
     return path[::-1]
 
 
-def scan_end(g):
-    """the lowest point of the last row with the proton on His57"""
-    last = max(i for i, _ in g)
-    return min((k for k in g if k[0] == last and g[k]["d2"] > 0), key=lambda k: g[k]["e"])
-
-
 def scan_released(rows):
     """{grid window: the window r_<grid window> minimized from it without the scan restraints (--release)}"""
     return {r["window"][2:]: r for r in rows if r["window"].startswith("r_")}
+
+
+def scan_reference(rows):
+    """the energy zero, as in the notebook: the lowest structure minimized without the scan restraints (the reactant
+    or a --release) with OG···C > 2 A and the proton on Ser195"""
+    free = [r for r in rows if r["window"] == "reactant" or r["window"].startswith("r_")]
+    return min(r["e"] for r in free if r["d2"] < 0 and r["d"] > 2.0)
+
+
+def scan_adduct(rows, g):
+    """the adduct and the lowest path into its basin, as in the notebook, or None: the adduct is the lowest structure
+    minimized without the scan restraints with OG···C < 1.7 A and the proton on His57; the path, the one through the
+    grid points whose highest energy is lowest, from the first point to any point whose --release reached it"""
+    add = {w: r for w, r in scan_released(rows).items() if r["d"] < 1.7 and r["d2"] > 0 and r["conv"]}
+    if not add:
+        return None
+    goals = [k for k, r in g.items() if r["window"] in add]
+    path = min((lowest_path(g, (0, 0), k) for k in goals), key=lambda pa: max(g[q]["e"] for q in pa))
+    return min(add.values(), key=lambda r: r["e"]), path
 
 
 @figure(59)
@@ -1373,15 +1386,15 @@ def ex59(theme, ctx):
     from matplotlib.colors import LinearSegmentedColormap
     c = L.style(theme)
     kcal = 1 / 4.184
-    runs = {s: scan_rows(ctx, s) for s in (1, 2, 3)}
+    runs = {s: scan_rows(ctx, s) for s in (1, 2, 3, 4, 5)}
     rows = runs[1]
-    e0 = rows[0]["e"]
+    e0 = scan_reference(rows)
     g = scan_grid(rows)
-    end = scan_end(g)
+    adduct, path = scan_adduct(rows, g)
     rel = scan_released(rows)
     frames = ctx.ext / ENZ / "seed_1" / "scan_frames.pdb"
-    # B: the adduct minimized without the scan restraints from the end of the lowest path
-    picks = [(rows[0], "reactant", "A"), (rel[g[end]["window"]], "end", "B")]
+    # B: the adduct, minimized without the scan restraints
+    picks = [(rows[0], "reactant", "A"), (adduct, "adduct", "B")]
     pngs = []
     for row, name, _ in picks:
         state = rows.index(row) + 1           # one model per window, in order
@@ -1427,17 +1440,20 @@ def ex59(theme, ctx):
     cs = am.tricontourf(x, y, z, levels=lv, cmap=cm)
     am.tricontour(x, y, z, levels=lv, colors=c["surface"], linewidths=0.5)
     am.plot(x, y, ".", ms=2, color=c["text2"], alpha=0.5)
-    path = lowest_path(g, (0, 0), end)
     am.plot([g[p]["d"] for p in path], [g[p]["d2"] for p in path], "-", lw=1.6, color=c["series"][1])
-    # --release: from each point of the last row to where the minimization without the scan restraints stopped
+    # --release: from each point of the last row (and from the grid's local minima) to where the minimization without
+    # the scan restraints stopped
     for w, r in rel.items():
         s0 = next(q for q in g.values() if q["window"] == w)
-        am.annotate("", (r["d"], r["d2"]), (s0["d"], s0["d2"]), arrowprops=dict(arrowstyle="-|>", color=c["text"],
-                    lw=0.8, shrinkA=0, shrinkB=2, mutation_scale=7))
+        if np.hypot(r["d"] - s0["d"], r["d2"] - s0["d2"]) > 0.03:
+            am.annotate("", (r["d"], r["d2"]), (s0["d"], s0["d2"]), arrowprops=dict(arrowstyle="-|>", color=c["text"],
+                        lw=0.8, shrinkA=0, shrinkB=2, mutation_scale=7))
         am.plot(r["d"], r["d2"], "o", ms=3.5, color=c["text"], mec=c["surface"], mew=0.6)
     for row, _, letter in picks:
         am.plot(row["d"], row["d2"], "o", ms=8, color=c["series"][1], mec=c["surface"], mew=1.5)
-        am.annotate(letter, (row["d"], row["d2"]), xytext=(7 if letter == "A" else -16, 4), textcoords="offset points",
+        # A to the left of its point, clear of the arrows that end there
+        am.annotate(letter, (row["d"], row["d2"]), xytext=(-15 if letter == "A" else -16, 4 if letter == "B" else -4),
+                    textcoords="offset points",
                     fontsize=10, fontweight="bold", color=c["text"])
     ys = list(y) + [rows[0]["d2"]]
     am.set_ylim(min(ys) - 0.06, max(ys) + 0.06); am.set_xlim(max(list(x) + [rows[0]["d"]]) + 0.04, min(x) - 0.04)
@@ -1450,19 +1466,30 @@ def ex59(theme, ctx):
     cax = fig.add_axes([0.66, 0.14, 0.012, 0.74])
     cb = fig.colorbar(cs, cax=cax); cb.outline.set_visible(False)
     cb.set_label("energy − reactant (kcal/mol)", color=c["text2"]); cb.ax.tick_params(colors=c["text2"])
-    # the energy along the lowest path of each replica
+    # the energy along the lowest path into the adduct's basin, in each replica that has one
     ah = fig.add_axes([0.79, 0.14, 0.2, 0.74])
-    for k, (s, rr) in enumerate(runs.items()):
+    none = []
+    for s, rr in runs.items():
         gs = scan_grid(rr)
-        ps = lowest_path(gs, (0, 0), scan_end(gs))
-        col = c["series"][[1, 0, 2][k]]
-        ah.plot([gs[p]["d"] for p in ps], [(gs[p]["e"] - rr[0]["e"]) * kcal for p in ps], "o-", ms=3.5,
+        found = scan_adduct(rr, gs)
+        if found is None:
+            none.append(s)
+            continue
+        r, ps = found
+        es = scan_reference(rr)
+        col = c["series"][[1, 0, 2][len(ah.lines) // 2]]
+        ah.plot([gs[p]["d"] for p in ps], [(gs[p]["e"] - es) * kcal for p in ps], "o-", ms=3.5,
                 color=col, label=f"replica {s}")
-        # the end of the path minimized without the scan restraints (open circle)
-        r = scan_released(rr)[gs[ps[-1]]["window"]]
-        ah.plot(r["d"], (r["e"] - rr[0]["e"]) * kcal, "o", ms=6, mfc="none", mec=col, mew=1.3)
-    ah.plot([], [], "o", ms=6, mfc="none", mec=c["text2"], mew=1.3, label="end, unrestrained")
+        # the adduct, minimized without the scan restraints (open circle)
+        ah.plot(r["d"], (r["e"] - es) * kcal, "o", ms=6, mfc="none", mec=col, mew=1.3)
+    ah.plot([], [], "o", ms=6, mfc="none", mec=c["text2"], mew=1.3, label="adduct, unrestrained")
+    # room above the paths for the legend
+    ah.set_ylim(top=1.4 * max(y for ln in ah.lines for y in ln.get_ydata()))
     ah.invert_xaxis(); ah.legend(fontsize=8, loc="upper left")
+    if none:
+        ah.text(0.97, 0.03, f"no adduct: replica{'s' if len(none) > 1 else ''} "
+                + " and ".join(str(s) for s in none), transform=ah.transAxes, ha="right", va="bottom", fontsize=8,
+                color=c["text2"])
     ah.set_xlabel("Ser195 OG – Lys15 C (Å)"); ah.set_ylabel("energy − reactant (kcal/mol)")
     ah.set_title("along the lowest path", fontsize=9.5, fontweight="normal")
     return fig
