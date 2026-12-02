@@ -15,19 +15,22 @@ plan reads scan.csv and scan_states.npz in the scan's directory.  The product's 
 without the scan restraints (--release) ended with the first coordinate beyond the first number of --product and the
 second beyond the second, both counted in the direction of the scan (for trypsin-BPTI: OG...C below 1.7 A, the proton
 on His57).  The path is the one through neighbouring grid points whose highest energy is lowest, from the first point
-to any point whose release reached that basin (with no such basin, to the lowest point of the last row beyond the
-second number).  The windows are the points within --band grid steps of that path in both coordinates, also outside
-the scan's grid (centres continued with its steps, starting structure from the nearest point of the grid), and --free
-trajectories without restraints from the lowest structure in the product's basin.  Writes umbrella_windows.json.
+to any point whose release reached that basin, and on from there to the grid point of the lowest of those releases
+(the product), so that the windows also cover the floor of the basin (with no such basin, to the lowest point of the
+last row beyond the second number).  The windows are the points within --band grid steps of that path in both
+coordinates, also outside the scan's grid (centres continued with its steps, starting structure from the nearest point
+of the grid), and --free trajectories without restraints from the lowest structure in the product's basin.  Writes
+umbrella_windows.json.
 
 run builds the scan's system again (the same options; a digest of the built positions checks that it is the same
 system), now with the bonds to hydrogen constrained outside the QM region and rigid water as in run_qmmm_md.py, adds
 the QM/MM force and harmonic restraints on the two coordinates (--k1, --k2, kJ/mol/A^2), and runs Langevin dynamics
-(--dt, --temperature, friction 1/ps) in its share of the windows: from the scan's structure, --equil-ps and then
---prod-ps, every atom moving.  Every --every steps it records the two coordinates and the distances the scan watched,
-and every ps it writes them, with the positions and velocities, to umbrella/<window>.npz; a window already there goes
-on from its last ps (with a new random seed), a finished one is skipped.  An SCF that does not converge is started
-afresh at the current structure and the steps are run again from there.
+(--dt, --temperature, friction 1/ps) in its share of the windows not finished yet (every --workers-th of them): from
+the scan's structure, --equil-ps and then --prod-ps, every atom moving.  Every --every steps it records the two
+coordinates, the distances the scan watched and those of --watch, and every ps it writes them, with the positions and
+velocities, to umbrella/<window>.npz; a window already there goes on from its last ps (with a new random seed and the
+distances it recorded before), a finished one is skipped.  An SCF that does not converge is started afresh at the
+current structure and the steps are run again from there.
 """
 
 import argparse
@@ -37,6 +40,7 @@ import json
 import os
 import sys
 import time
+import zlib
 
 import numpy as np
 import openmm as mm
@@ -105,6 +109,12 @@ def plan(a):
         goals = [min((k for k in g if k[0] == last and (g[k]["d2"] - p2) * s2 > 0), key=lambda k: g[k]["e"])]
         product = None
     path = min((lowest_path(g, (0, 0), k) for k in goals), key=lambda pa: max(g[q]["e"] for q in pa))
+    if product:
+        # on to the grid point of the product itself: the path reaches the basin at its edge, and windows that stop
+        # there leave the basin's floor to the tails of the last ones (the first run of trypsin-BPTI)
+        pk = tuple(int(v) for v in product[3:].split("_"))
+        if pk not in path:
+            path = path + lowest_path(g, path[-1], pk)[1:]
     e_top = max(g[p]["e"] for p in path)
     if a.local:
         # only the end of the path, from its first point within --local kcal/mol of its highest
@@ -160,9 +170,7 @@ def run(a):
     coords = [coordinate(top, sa["scan"]), coordinate(top, sa["scan2"])]
     for n, c in enumerate(coords):
         system.addForce(restraint(c, n))
-    watch = [(find_atom(top, p.split("-")[0]), find_atom(top, p.split("-")[1]), p)
-             for p in sa["watch"].split(",") if p.strip()]
-    names = ["t", "xi1", "xi2"] + [w[2] for w in watch]
+    pairs = [p for p in (sa["watch"] + "," + a.watch).split(",") if p.strip()]
     print(f"worker {a.worker} of {a.workers}: QM region {len(qm)} atoms + {len(qmmm.region.links)} link atoms, charge "
           f"{qcharge}; {system.getNumConstraints()} constraints", flush=True)
     out = os.path.join(a.dir, "umbrella")
@@ -171,29 +179,41 @@ def run(a):
     n_all = round((a.equil_ps + a.prod_ps) / dt)
     per_ps = round(1.0 / dt)
 
+    def steps_done(w):
+        f = os.path.join(out, w["name"] + ".npz")
+        if not os.path.exists(f):
+            return 0
+        with np.load(f) as d:
+            return int(d["steps"])
+
+    # the windows not finished, shared out when the workers start: windows added to a plan later (or a stopped run)
+    # are spread over all of them, not left to the ones their place in the list falls on
+    todo = [k for k, w in enumerate(windows) if steps_done(w) < n_all]
+    mine = set(todo[a.worker::a.workers])
+
     def value(x, box, c):
         d = np.linalg.norm(mic(x[c[1]] - x[c[0]], box))
         return d if len(c) == 2 else d - np.linalg.norm(mic(x[c[2]] - x[c[1]], box))
 
-    def sample(ctx):
+    def sample(ctx, watch):
         st = ctx.getState(getPositions=True, enforcePeriodicBox=False)
         x = st.getPositions(asNumpy=True).value_in_unit(u.nanometer)
         box = st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer)
-        return [10.0 * value(x, box, c) for c in coords] + [10.0 * value(x, box, (i, j)) for i, j, _ in watch]
+        return [10.0 * value(x, box, c) for c in coords] + [10.0 * value(x, box, (i, j)) for i, j in watch]
 
     for k, w in enumerate(windows):
-        if k % a.workers != a.worker:
+        if k not in mine:
             continue
         f = os.path.join(out, w["name"] + ".npz")
-        done, rec, x, v = 0, [], None, None
+        done, rec, x, v, names = 0, [], None, None, ["t", "xi1", "xi2"] + pairs
         if os.path.exists(f):
             with np.load(f) as d:
                 done, rec, x, v = int(d["steps"]), [list(r) for r in d["samples"]], d["x"], d["v"]
-        if done >= n_all:
-            print(f"{w['name']}: done ({done} steps)", flush=True)
-            continue
+                names = [str(s) for s in d["names"]]
+        watch = [(find_atom(top, p.split("-")[0]), find_atom(top, p.split("-")[1])) for p in names[3:]]
         integ = mm.LangevinMiddleIntegrator(a.temperature * u.kelvin, 1 / u.picosecond, a.dt * u.femtoseconds)
-        seed = (a.seed * 100003 + 1009 * k + done // per_ps) % 2 ** 31 or 1
+        # from the window's name, not its place in the plan: a plan with more windows keeps every window's seeds
+        seed = (a.seed * 100003 + zlib.crc32(w["name"].encode()) + done // per_ps) % 2 ** 31 or 1
         integ.setRandomNumberSeed(seed)
         ctx = mm.Context(system, integ, plat, props)
         for n, (kk, c) in enumerate(((w["k1"], w["c1"]), (w["k2"], w["c2"]))):
@@ -224,7 +244,7 @@ def run(a):
                     qmmm.restart(ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(
                         u.nanometer))
             done = ctx.getStepCount() - base
-            rec.append([done * dt] + sample(ctx))
+            rec.append([done * dt] + sample(ctx, watch))
             if done // per_ps > saved or done >= n_all:
                 saved = done // per_ps
                 st = ctx.getState(getPositions=True, getVelocities=True, enforcePeriodicBox=False)
@@ -274,6 +294,8 @@ def main():
     r.add_argument("--platform", default="", help="default: the scan's")
     r.add_argument("--seed", type=int, default=1)
     r.add_argument("--max-fails", type=int, default=20, help="SCFs started afresh before a window gives up")
+    r.add_argument("--watch", default="", help="more distances to record besides the scan's, e.g. "
+                   "E:195:HG-I:16:N (windows already started keep the ones they had)")
     a = ap.parse_args()
     plan(a) if a.cmd == "plan" else run(a)
 

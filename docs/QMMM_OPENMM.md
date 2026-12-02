@@ -760,19 +760,21 @@ the free energy at 300 K needs sampling. `qmmm_umbrella.py` runs umbrella sampli
 1. `qmmm_scan.py ... --release --save-states` writes, besides the map, the positions of the whole system at every
    window (`scan_states.npz`, ~75 MB for the 46 676 atoms and ~130 windows of trypsin–BPTI).
 2. `qmmm_umbrella.py plan <dir> --product 1.7,0` takes the lowest path through the grid into the product's basin (the
-   basin where the `--release` minimizations ended beyond the two values of `--product`), and plans a window at every
-   grid point within `--band` steps of it, also beyond the grid. `--local K` keeps only the end of the path, from
-   its first point within K kcal/mol of its highest. `--free N` adds N trajectories without restraints from the
-   lowest structure in the product's basin. For the five L4 maps at a5569b79: 50–58 windows along the whole path,
-   22–30 with `--local 5`.
+   basin where the `--release` minimizations ended beyond the two values of `--product`). The path goes on inside the
+   basin to the grid point of the lowest of those minimizations, the product. A window goes at every grid point
+   within `--band` steps of the path, also beyond the grid. `--local K` keeps only the end of the path, from its
+   first point within K kcal/mol of its highest. `--free N` adds N trajectories without restraints from the product.
+   A plan made again keeps the windows already run (same names, centres and starting structures).
 3. `qmmm_umbrella.py run <dir> --worker k --workers N` builds the scan's system again and checks it with a digest of
-   the built positions. It then runs Langevin dynamics in its share of the windows:
+   the built positions. The windows not finished yet are shared out among the N workers. Each worker runs Langevin
+   dynamics in its share:
    - every atom moves, unlike the scan, where atoms beyond `--free-radius` stay fixed;
    - the bonds to hydrogen are constrained outside the QM region and the water is rigid, as in `run_qmmm_md.py`;
-   - steps of 0.5 fs (see the time step above), 300 K, friction 1/ps;
+   - steps of 0.5 fs (see the time step above), 300 K, friction 1/ps, random seeds from the window's name;
    - harmonic restraints set by the plan, `--k1` = 1000 and `--k2` = 250 kJ/mol/Å², which give spreads of 0.05 and
      0.1 Å at 300 K, half the grid's steps;
-   - `--equil-ps` and then `--prod-ps`, the coordinates recorded every 5 fs.
+   - `--equil-ps` and then `--prod-ps`, the coordinates and the scan's watched distances (plus `--watch`) recorded
+     every 5 fs.
 
    Each ps goes to `umbrella/<window>.npz` with positions and velocities. A run that stops goes on from there, and a
    longer `--prod-ps` extends the windows already done. An SCF that does not converge is started afresh at the
@@ -780,41 +782,68 @@ the free energy at 300 K needs sampling. `qmmm_umbrella.py` runs umbrella sampli
 4. `umbrella_fes.py <dir> --reactant 2.0,0` decorrelates each window by its statistical inefficiency (pymbar) and
    solves MBAR. The free energy F(ξ1, ξ2) is −kT ln of the unbiased weight in bins of 0.05 × 0.1 Å.
    - The product is the local minimum reached by going down F, to the lowest neighbouring bin each time, from the
-     scan's product. The product has a basin when that walk ends inside its region.
+     scan's product. The product has a basin when that walk ends inside its region and inside the map (all eight
+     neighbouring bins sampled). A walk that ends at the edge of the map gives no basin: F may go on falling beyond
+     the windows.
    - The saddle is the highest bin of the path from the reactant whose highest bin is lowest.
    - The lowest bin of the product's region is not the product: that region also holds the slope below the saddle. On
      a test surface with a basin 0.55 kcal/mol deep, that bin lay on the slope, and the depth came out zero even on the
      exact F.
-   - The result counts as a free-energy minimum only when the product has a basin in five checks: all the production,
-     at least 95 % of 100 bootstrap resamplings whose map connects, each half of the production, and bins twice as
-     large.
+   - Uncertainties come from a bootstrap that resamples 1-ps blocks of each window (`--block-ps`).
+   - The result counts as a free-energy minimum only when the product has a basin in five checks: all the production;
+     at least 95 % of 100 bootstrap resamplings whose map connects, with at least 80 % connecting; each half of the
+     production; and bins twice as large.
+   - For each trajectory without restraints it reports when it left the product's region, and every recorded
+     distance in its last ps.
 
 Test of the analysis on synthetic surfaces (Metropolis samples of a known F in 49 windows like these, `k1`/`k2` as
-above; the samples per window are decorrelated ones):
+above, ~70 decorrelated samples per window in 10 ps and ~130 in 20 ps):
 
-| Surface | Samples per window | Checks passed | Depth (bootstrap) |
+| Surface | Production per window | Checks passed | Depth (block bootstrap) |
 |---|---|---|---|
-| basin 0.55 kcal/mol deep | ~70 (two random seeds) | 5 and 5 of 5 | 0.80 ± 0.15, 0.58 ± 0.16 |
-| basin 0.55 kcal/mol deep | ~130 | 5 of 5 | 0.60 ± 0.13 |
-| no basin | ~70 (two random seeds) | 0 and 2 of 5 | basins in 40 % and 78 % of the resamplings, up to 0.58 and 0.38 |
-| no basin | ~130 | 2 of 5 | basins in 58 % of the resamplings, up to 0.18 |
+| basin 0.55 kcal/mol deep | 10 ps (two random seeds) | 3 and 4 of 5 | 0.65 ± 0.22, 0.40 ± 0.32 |
+| basin 0.55 kcal/mol deep | 20 ps | 5 of 5 | 0.54 ± 0.16 |
+| no basin | 10 ps (two random seeds) | 0 and 1 of 5 | 0.00 ± 0.00, 0.02 ± 0.04 |
+| no basin | 20 ps | 2 of 5 | 0.04 ± 0.06 |
 
-With no basin, noise alone made one in many resamplings, and in one test also on the full map (0.01 kcal/mol deep).
-None of these passed all five checks. Depths below ~0.5 kcal/mol need more than ~70 decorrelated samples per window.
-The trajectories without restraints left the 0.55-kcal/mol basin of the test surface as well (a barrier of about
-1 kT); staying for many ps would point to a barrier of several kT, leaving says little.
+With no basin, noise made one in up to half of the resamplings, and in one test also on the full map (0.01 kcal/mol
+deep); none of those cases passed all five checks. A basin of 0.55 kcal/mol (about 1 kT) needed 20 ps per window. The
+first version of the analysis (no edge rule, bootstrap of single decorrelated samples) passed both 10-ps basin tests
+5 of 5, and did not tell a floor inside the map from one at its edge (below). The trajectories without restraints
+left the 0.55-kcal/mol basin of the test surface as well; leaving says little about a basin that shallow.
 
 Checked locally:
 - With a fake QM force that fails the SCF at random (2 %), the run retried every failed step. Its sample times stayed
   evenly spaced.
 - A rerun with a longer `--prod-ps` continued the windows, and a third run skipped them.
+- A plan with more windows: two workers shared all the unfinished ones; windows begun earlier kept the distances they
+  had recorded, and the new ones also recorded those of `--watch`.
 - With the real CPU build of MOPAC, 30 steps of one window took 2.1 s per step (QM–MM PME on the CPU) with no SCF
   failures.
 
-Not yet run on a GPU. `colab/enzyme_umbrella_colab.ipynb` runs the scan for one seed, plans with `--local 5`, runs
-the windows in four processes and analyses them. The only timing so far is 0.027 s per 0.5-fs step of trypsin–BPTI
-QM/MM dynamics on an A100 with one process (`--tolerance 0.001`). At that rate ~30 windows and 4 free trajectories of
-12 ps each take about 6 h; how much four processes gain is not measured.
+**First run** (seed 1, A100, at 7ff2db3e, `colab/enzyme_umbrella_colab.ipynb`): `--local 5` gave 22 windows and 4
+free trajectories of 2 + 10 ps, with no SCF started afresh.
+- Four workers took 0.123–0.125 s per step each, about 32 steps/s in all. With two left, 0.058 s each, about 34
+  steps/s. One process had done about 37 steps/s (0.027 s per step, example 55). On the A100 more workers did not add
+  throughput. The 26 trajectories took about 5.3 h (from the per-step times).
+- Statistical inefficiency 2–4 samples of 5 fs. Block averages of ξ1 and ξ2 grew past that in some windows, up to 9–31
+  samples for blocks of 1–2 ps (u5_6, u8_6). Hence the block bootstrap.
+- MBAR: the walk down from the scan's product (ξ1 1.47, ξ2 +0.82 Å) ended at (1.475, +0.75), 1.04 kcal/mol below the
+  saddle at (1.675, +0.15). A separate 2D WHAM on 0.01 × 0.02 Å bins gave a flat floor around (1.5, +0.45 to +0.75),
+  1.12 below the same saddle.
+- That floor lay at the edge of the windows: their centres reached ξ2 = +0.5 at ξ1 = 1.5, and the bins beyond were
+  reached only by the tails of the last ones. The plan stopped the path at the first grid point in the product's
+  basin. It now goes on to the product (8 more windows for this seed, ξ1 1.4–1.6 Å, ξ2 +0.3 to +0.9 Å).
+- The first version of the analysis passed this run 5 of 5 while noting the edge. With the edge rule and the block
+  bootstrap it passes 2 of 5 (basin in 31 of 100 resamplings, walk ending at the edge in 69): not shown to be a
+  free-energy minimum by these samples.
+- Lowest bin of the reactant's side: (2.125, −0.65), also at the edge. The reactant's basin lies beyond the windows,
+  so F there is not the reactant's minimum.
+- Free trajectories from the product: three went back to the reactant within 0.3–1.6 ps (ξ1 ≈ 2.5 Å, the proton on
+  Ser195) and stayed for the rest of the 12 ps. The fourth kept the OG–C bond (ξ1 ≈ 1.40 Å) for all 12 ps. From about
+  4.5 ps on, the proton was ~2.3 Å from OG and 2.0–2.4 Å from NE2. The C–N bond of Lys15 to residue 16 went from 1.5 to
+  1.7–2.0 Å (0.5-ps means). Where the proton went was not recorded; the notebook now records its distances to
+  I:16 N and I:15 O.
 
 ## Validation
 

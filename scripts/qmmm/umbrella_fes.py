@@ -13,16 +13,19 @@ On that map: the reactant is the lowest bin of the reactant's region (--reactant
 values, in the direction of the scan), or, without that region in the windows, the lowest bin before the first point
 of the path the windows were planned on.  The product is found by going down from the bin of the scan's product
 (product_xi in umbrella_windows.json) to the lowest neighbouring bin, as long as there is a lower one: when that ends
-inside the product's region (umbrella_windows.json), the product has a basin there; when it leaves the region, it has
-none on this map.  (The lowest bin of the region is not the answer: the region also holds the slope below the
-saddle, and on a test surface with a basin 0.6 kcal/mol deep that bin lay on the slope.)  The saddle is the highest
-bin on the path from the reactant to the product's bin whose highest bin is lowest (neighbours with diagonals); the
-depth F(saddle) - F(product) is above zero only when a barrier separates them.  Noise in F can make a small local
-minimum too, so the depth is printed next to the spread of F along that path and across resamplings.  Uncertainties
-by bootstrap (--bootstrap resamplings of the decorrelated samples of each window, MBAR solved again each time); the
-same numbers from the first and the second half of each production, and on bins twice as large; the overlap of each
-window with its closest neighbour (MBAR overlap matrix).  The trajectories without restraints (free<n>): when, if at
-all, each one left the product's region.
+inside the product's region (umbrella_windows.json) and inside the map (all eight neighbours of the bin sampled), the
+product has a basin there; when it ends at the edge of the map, the floor may lie beyond the windows and there is no
+closed basin on this map (in the first run of trypsin-BPTI the windows stopped short of the scan's product and the way
+down ended at their edge, in bins only the tails of the last windows reached); when it leaves the region, there is
+none.  (The lowest bin of the region is not the answer: the region also holds the slope below the saddle, and on a
+test surface with a basin 0.6 kcal/mol deep that bin lay on the slope.)  The saddle is the highest bin on the path from
+the reactant to the product's bin whose highest bin is lowest (neighbours with diagonals); the depth F(saddle) -
+F(product) is above zero only when a barrier separates them.  Noise in F can make a small local minimum too, so the
+depth is printed next to the spread of F along that path and across resamplings.  Uncertainties by a block bootstrap
+(--bootstrap resamplings of --block-ps blocks of the decorrelated samples of each window, MBAR solved again each time);
+the same numbers from the first and the second half of each production, and on bins twice as large; the overlap of
+each window with its closest neighbour (MBAR overlap matrix).  The trajectories without restraints (free<n>): when, if
+at all, each one left the product's region, and every distance recorded in its last ps.
 
 Writes umbrella_fes.csv (bins: centres, F and its bootstrap standard deviation in kcal/mol, samples), umbrella_fes.png
 and umbrella_summary.txt.
@@ -49,9 +52,9 @@ def load(d, skip):
         if not os.path.exists(f):
             continue
         with np.load(f) as z:
-            s, eq, temp = z["samples"], float(z["equil_ps"]), float(z["temperature"])
+            s, eq, temp, names = z["samples"], float(z["equil_ps"]), float(z["temperature"]), list(z["names"])
         if w["k1"] == 0 and w["k2"] == 0:
-            free.append((w, s))
+            free.append((dict(w, names=[str(v) for v in names]), s))
         else:
             wins.append(dict(w, s=s[s[:, 0] > eq + skip], temperature=temp))
     return plan, wins, free
@@ -151,11 +154,18 @@ def neighbours(f, q):
             and 0 <= q[1] + b < f.shape[1] and np.isfinite(f[q[0] + a, q[1] + b])]
 
 
+def edge(f, q):
+    """a neighbour of bin q is off the map or not sampled"""
+    return any(not (0 <= q[0] + a < f.shape[0] and 0 <= q[1] + b < f.shape[1]) or not np.isfinite(f[q[0] + a, q[1] + b])
+               for a in (-1, 0, 1) for b in (-1, 0, 1))
+
+
 def analyse(f, reg, p0):
     """the reactant (lowest bin of its region), the product (the local minimum reached by going down from the bin
     nearest p0, the product of the scan, to the lowest neighbour each time), the highest bin of the path between them
-    whose highest bin is lowest, and that path; product None when the way down leaves the product's region (no basin
-    there); None when the map has no reactant or does not connect"""
+    whose highest bin is lowest, and that path; a basin only when the way down ends inside the product's region and
+    inside the map (all eight neighbours sampled: at the edge of the map the floor may lie beyond the windows, as in
+    the first run of trypsin-BPTI); None when the map has no reactant or does not connect"""
     def lowest(mask):
         g = np.where(mask & np.isfinite(f), f, np.inf)
         return tuple(int(v) for v in np.unravel_index(np.argmin(g), f.shape)) if np.isfinite(g.min()) else None
@@ -176,8 +186,11 @@ def analyse(f, reg, p0):
     if path is None:
         return None
     s = max(path, key=lambda b: f[b])
-    res = dict(r=r, start=start, m=q, s=s, path=path, basin=bool(inside and q != r))
-    res.update(dF=f[q] - f[r], barrier=f[s] - f[r], depth=(f[s] - f[q]) if res["basin"] else 0.0)
+    res = dict(r=r, start=start, m=q, s=s, path=path, inside=bool(inside and q != r), at_edge=edge(f, q),
+               r_edge=edge(f, r))
+    res["basin"] = res["inside"] and not res["at_edge"]
+    res.update(dF=f[q] - f[r], barrier=f[s] - f[r], depth=(f[s] - f[q]) if res["basin"] else 0.0,
+               drop=f[s] - f[q])
     return res
 
 
@@ -191,6 +204,8 @@ def main():
     ap.add_argument("--min-samples", type=int, default=5, help="decorrelated samples a bin needs")
     ap.add_argument("--skip-ps", type=float, default=0.0, help="more of each production to leave out")
     ap.add_argument("--bootstrap", type=int, default=100)
+    ap.add_argument("--block-ps", type=float, default=1.0, help="the bootstrap resamples blocks this long of each "
+                    "window's decorrelated samples")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     out = []
@@ -231,16 +246,22 @@ def main():
     res = analyse(f, reg, p0)
     rng = np.random.default_rng(a.seed)
     boot, fb = [], []
+    # whole blocks of each window: in the first trypsin-BPTI run the statistical inefficiency (2-4 samples) missed a
+    # slower drift that block averages showed in some windows
+    blk = []
+    for w, p in zip(wins, picks):
+        b = np.floor((w["s"][p, 0] - w["s"][0, 0]) / a.block_ps + 1e-9).astype(int)
+        blk.append([p[b == v] for v in np.unique(b)])
     for _ in range(a.bootstrap):
-        pk = [rng.choice(p, size=len(p), replace=True) for p in picks]
+        pk = [np.concatenate([bl[i] for i in rng.integers(0, len(bl), len(bl))]) for bl in blk]
         xb, lwb, _, _ = solve(wins, pk, beta, f_k)
         fbb, _ = fes(xb, lwb, edges, kt, a.min_samples)
         rb = analyse(fbb, reg, p0)
         if rb:
-            boot.append([rb["basin"], rb["dF"], rb["barrier"], rb["depth"]])
+            boot.append([rb["basin"], rb["dF"], rb["barrier"], rb["depth"], rb["inside"]])
         if res:
             fb.append(fbb - fbb[res["r"]])
-    boot = np.array(boot, dtype=float).reshape(-1, 4)
+    boot = np.array(boot, dtype=float).reshape(-1, 5)
     with warnings.catch_warnings():         # bins that no resampling filled
         warnings.simplefilter("ignore", RuntimeWarning)
         f_sd = np.nanstd(np.array(fb), axis=0) if fb else np.full_like(f, np.nan)
@@ -250,30 +271,38 @@ def main():
     def where(q):
         return f"xi1 {c1[q[0]]:.3f}, xi2 {c2[q[1]]:+.2f} A"
 
-    def edge(q):
-        """a neighbour of bin q is off the map or not sampled"""
-        nb = [(q[0] + da, q[1] + db) for da in (-1, 0, 1) for db in (-1, 0, 1)]
-        return any(not (0 <= i < f.shape[0] and 0 <= j < f.shape[1]) or not np.isfinite(f[i, j]) for i, j in nb)
-
     def line(r):
         if r is None:
             return "no connected map"
-        if not r["basin"]:
+        if not r["inside"]:
             return "no basin (the way down from the scan's product leaves its region)"
+        if r["at_edge"]:
+            return (f"the way down ends at the edge of the map, {r['drop']:.2f} kcal/mol below the highest point: no "
+                    f"closed basin on this map")
         return (f"product - reactant {r['dF']:+.2f}, highest point {r['barrier']:+.2f}, depth {r['depth']:.2f} "
                 f"kcal/mol")
 
     if res is None:
         say("the map has no reactant bin, or does not connect it with the product of the scan")
     else:
-        say(f"reactant: {where(res['r'])}; from the scan's product ({p0[0]:.2f}, {p0[1]:+.2f} A) the way down ends at "
-            f"{where(res['m'])}, " + ("a local minimum in the product's region" if res["basin"] else
-                                     "outside the product's region: NO product basin on this map"))
-        if res["basin"]:
+        say(f"reactant (the lowest bin of its region on this map): {where(res['r'])}"
+            + ("; at the edge of the map: the reactant's basin goes on beyond the windows, and F is measured from this "
+               "bin, not from the reactant's minimum" if res["r_edge"] else ""))
+        say(f"from the scan's product ({p0[0]:.2f}, {p0[1]:+.2f} A) the way down ends at {where(res['m'])}, "
+            + ("a local minimum inside the map, in the product's region" if res["basin"] else
+               "in the product's region but at the edge of the sampled map: the floor may lie beyond the windows, NO "
+               "closed basin on this map" if res["inside"] else
+               "outside the product's region: NO product basin on this map"))
+        if res["inside"]:
             say(f"product - reactant {res['dF']:+.2f} kcal/mol; highest point of the path between them "
-                f"{where(res['s'])}, {res['barrier']:+.2f}; depth of the product below it {res['depth']:.2f} kcal/mol")
+                f"{where(res['s'])}, {res['barrier']:+.2f}; "
+                + (f"depth of the product below it {res['depth']:.2f} kcal/mol" if res["basin"] else
+                   f"the product's bin {res['drop']:.2f} below it (not a depth: the bin is at the edge)"))
         if len(boot):
-            say(f"  bootstrap: a product basin in {int(boot[:, 0].sum())} of {a.bootstrap} resamplings"
+            say(f"  bootstrap ({a.block_ps:g}-ps blocks): a product basin in {int(boot[:, 0].sum())} of "
+                f"{a.bootstrap} resamplings"
+                + (f"; the way down ended at the edge of the map in the product's region in "
+                   f"{int((boot[:, 4] * (1 - boot[:, 0])).sum())}" if (boot[:, 4] * (1 - boot[:, 0])).any() else "")
                 + (f" ({a.bootstrap - len(boot)} without a connected map)" if len(boot) < a.bootstrap else ""))
             for k, name in ((1, "product - reactant"), (2, "highest point - reactant"), (3, "depth (0 without a basin)")):
                 v = boot[boot[:, 0] > 0, k] if k < 3 else boot[:, k]
@@ -285,9 +314,7 @@ def main():
             f"{np.nanmax(sd_path):.2f} kcal/mol")
         if res["s"] == res["r"]:
             say("NOTE: the highest point is the reactant's bin itself: the windows do not reach a barrier on that side")
-        if edge(res["m"]):
-            say("NOTE: the product's bin touches the edge of the sampled map: its basin may go on beyond the windows")
-        if edge(res["s"]):
+        if edge(f, res["s"]):
             say("NOTE: the highest point touches the edge of the sampled map")
         # the same on the two halves of each production (bins need half the samples) and on bins twice as large
         # a resampling whose map does not connect (bins below --min-samples) says nothing either way, but when more
@@ -325,6 +352,10 @@ def main():
             f"(xi1 {s[left[0], 1]:.2f}, xi2 {s[left[0], 2]:+.2f} A); in it {100 * prod.mean():.0f} % of "
             f"{s[-1, 0]:.1f} ps" if left.size else f"stayed in the product's region for all {s[-1, 0]:.1f} ps "
             f"(xi1 {s[:, 1].min():.2f}-{s[:, 1].max():.2f}, xi2 {s[:, 2].min():+.2f} to {s[:, 2].max():+.2f} A)"))
+        # where it ended, in every distance recorded: xi2 alone does not tell where the proton went
+        end = s[s[:, 0] > s[-1, 0] - 1.0]
+        say("  its last ps: " + ", ".join(f"{n} {end[:, c].mean():.2f}" for c, n in enumerate(w["names"]) if c)
+            + " A")
 
     with open(os.path.join(a.dir, "umbrella_fes.csv"), "w") as fh:
         fh.write("xi1,xi2,F_kcal,sd_kcal,samples\n")
