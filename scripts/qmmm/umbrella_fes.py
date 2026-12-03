@@ -9,6 +9,13 @@ two coordinates (pymbar.timeseries), and solves MBAR on the restraint energies o
 The free energy F(xi1, xi2) at the temperature of the runs is then -kT ln of the unbiased weight in each bin
 (--bin1 x --bin2 A; bins with fewer than --min-samples samples are left out).
 
+For a second coordinate d(D-H) - d(H-A) (scan2 in umbrella_windows.json, or --transfer D-H-A), the samples in which H
+is bonded to neither D nor A (both distances above --bonded) are left out first, and with them windows with less than
+--min-ps left.  xi2 then no longer says where H is between D and A, and a map with those samples mixes two states: in
+trypsin-BPTI the proton went on from His57 to the N of Ala16 in three windows and did not come back, those samples
+lay next to the adduct's floor (xi1 1.40-1.47, xi2 about +0.72 A), and with them the adduct came out 0.1-0.2 kcal/mol
+deeper.  The summary names those windows, and the map is then the free energy of the state with H bonded to D or A.
+
 On that map: the reactant is the lowest bin of the reactant's region (--reactant: both coordinates before these
 values, in the direction of the scan), or, without that region in the windows, the lowest bin before the first point
 of the path the windows were planned on.  The product is found by going down from the bin of the scan's product
@@ -25,7 +32,8 @@ depth is printed next to the spread of F along that path and across resamplings.
 (--bootstrap resamplings of --block-ps blocks of the decorrelated samples of each window, MBAR solved again each time);
 the same numbers from the first and the second half of each production, and on bins twice as large; the overlap of
 each window with its closest neighbour (MBAR overlap matrix).  The trajectories without restraints (free<n>): when, if
-at all, each one left the product's region, and every distance recorded in its last ps.
+at all, each one left the product's region or H left both D and A, and every distance recorded in its last ps.  When
+the reactant's bin is at the edge of the map it is called R: F above it is not a reaction free energy.
 
 Writes umbrella_fes.csv (bins: centres, F and its bootstrap standard deviation in kcal/mol, samples), umbrella_fes.png
 and umbrella_summary.txt.
@@ -43,21 +51,70 @@ KB = 0.0083144626      # kJ/mol/K
 KCAL = 4.184
 
 
-def load(d, skip):
+def bonded(names, s, transfer, cut):
+    """for a second coordinate D-H-A: per sample, whether H is within cut of D or of A; None when D-H and H-A were not
+    recorded"""
+    d, h, acc = transfer.split("-")
+    cols = [next((k for k, n in enumerate(names) if n in (f"{p}-{q}", f"{q}-{p}")), None)
+            for p, q in ((d, h), (h, acc))]
+    if None in cols:
+        return None
+    return np.minimum(s[:, cols[0]], s[:, cols[1]]) < cut
+
+
+def returns(on, dt, least=0.1):
+    """how many times H, after it first left D and A, was bonded to one of them again for at least `least` ps (a
+    crossing back and forth on the way out, a few samples long, is not a return)"""
+    n, runs = 0, 0
+    for v in on[np.argmax(~on):]:
+        n = n + 1 if v else 0
+        runs += n == max(1, round(least / dt))
+    return int(runs)
+
+
+def partner(names, s, transfer):
+    """the recorded distance of H to an atom other than D and A that is shortest on average over the samples s"""
+    d, h, acc = transfer.split("-")
+    cand = [(s[:, k].mean(), n) for k, n in enumerate(names)
+            if k >= 3 and h in n.split("-") and not {d, acc} & set(n.split("-"))]
+    return f"{min(cand)[1]} {min(cand)[0]:.2f} A" if cand and len(s) else ""
+
+
+def load(d, skip, transfer, cut, min_ps):
+    """the restrained windows (production only; for a second coordinate D-H-A only the samples with H bonded to D or
+    A, and a window with less than min_ps of those left out), the windows left out, the free trajectories and D-H-A
+    (transfer, or by default scan2 of the plan; empty when not three atoms)"""
     with open(os.path.join(d, "umbrella_windows.json")) as fh:
         plan = json.load(fh)
-    wins, free = [], []
+    transfer = plan.get("scan2", "") if transfer is None else transfer
+    transfer = transfer if len(transfer.split("-")) == 3 else ""
+    wins, out, free = [], [], []
     for w in plan["windows"]:
         f = os.path.join(d, "umbrella", w["name"] + ".npz")
         if not os.path.exists(f):
             continue
         with np.load(f) as z:
-            s, eq, temp, names = z["samples"], float(z["equil_ps"]), float(z["temperature"]), list(z["names"])
+            s, eq, temp = z["samples"], float(z["equil_ps"]), float(z["temperature"])
+            names = [str(v) for v in z["names"]]
         if w["k1"] == 0 and w["k2"] == 0:
-            free.append((dict(w, names=[str(v) for v in names]), s))
-        else:
-            wins.append(dict(w, s=s[s[:, 0] > eq + skip], temperature=temp))
-    return plan, wins, free
+            free.append((dict(w, names=names), s))
+            continue
+        p = s[s[:, 0] > eq + skip]
+        w = dict(w, names=names, temperature=temp, n_prod=len(p))
+        on = bonded(names, p, transfer, cut) if transfer else None
+        w["checked"] = on is not None
+        if on is not None and not on.all():
+            # H on another atom: xi2 then no longer says where it is between D and A, and the map would mix that
+            # state with the transfer between them (in trypsin-BPTI the proton went on from His57 to the N of residue
+            # 16 in three windows and did not come back)
+            on_all = bonded(names, s, transfer, cut)
+            w["off"] = dict(frac=1.0 - on.mean(), t=s[np.argmax(~on_all), 0], back=returns(on_all, s[1, 0] - s[0, 0]),
+                            where=partner(names, p[~on], transfer))
+            p = p[on]
+        w["s"] = p
+        dt = s[1, 0] - s[0, 0] if len(s) > 1 else 0.0
+        (wins if len(p) * dt >= min_ps else out).append(w)
+    return plan, wins, out, free, transfer
 
 
 def decorrelate(wins):
@@ -207,6 +264,12 @@ def main():
     ap.add_argument("--block-ps", type=float, default=1.0, help="the bootstrap resamples blocks this long of each "
                     "window's decorrelated samples")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--transfer", default=None, help="the second coordinate's atoms D-H-A, e.g. "
+                    "E:195:OG-E:195:HG-E:57:NE2 (default: scan2 in umbrella_windows.json when it has three atoms)")
+    ap.add_argument("--bonded", type=float, default=1.5, help="H counts as bonded to D or A within this distance (A); "
+                    "1.5 is half of a D-A distance of 3 A, so a proton between them on its way counts too")
+    ap.add_argument("--min-ps", type=float, default=1.0, help="a window with less production than this left (H "
+                    "bonded to D or A) is left out")
     a = ap.parse_args()
     out = []
 
@@ -214,7 +277,7 @@ def main():
         print(s, flush=True)
         out.append(s)
 
-    plan, wins, free = load(a.dir, a.skip_ps)
+    plan, wins, dropped, free, tr = load(a.dir, a.skip_ps, a.transfer, a.bonded, a.min_ps)
     if len(wins) < 2:
         raise SystemExit(f"{len(wins)} restrained windows with samples in {a.dir}/umbrella")
     temp = wins[0]["temperature"]
@@ -225,6 +288,24 @@ def main():
         f"production {min(w['s'][-1, 0] - w['s'][0, 0] for w in wins):.1f}-{max(w['s'][-1, 0] - w['s'][0, 0] for w in wins):.1f} ps "
         f"per window, statistical inefficiency {min(w['g'] for w in wins):.0f}-{max(w['g'] for w in wins):.0f} samples, "
         f"{sum(len(w['idx']) for w in wins)} decorrelated samples; {temp:.0f} K")
+    offw = [w for w in wins + dropped if "off" in w]
+    if tr:
+        d_, h_, a_ = tr.split("-")
+        both = f"{h_} bonded to {d_} or {a_}"
+        unchecked = [w["name"] for w in wins + dropped if not w["checked"]]
+        if unchecked:
+            say(f"not checked whether {both} ({d_}-{h_} and {h_}-{a_} not recorded): {', '.join(unchecked)}")
+        if offw:
+            say(f"{h_} bonded to neither {d_} nor {a_} (both above {a.bonded:g} A) in {len(offw)} of "
+                f"{len(wins) + len(dropped)} windows: " + "; ".join(
+                    f"{w['name']} {100 * w['off']['frac']:.0f} % of its production, from {w['off']['t']:.2f} ps, "
+                    + (f"back {w['off']['back']} times" if w["off"]["back"] else "not back")
+                    + (f", nearest recorded {w['off']['where']}" if w["off"]["where"] else "") for w in offw))
+            say(f"the map below is the free energy with {both}: those samples are left out"
+                + (f", and the windows with less than {a.min_ps:g} ps left: {', '.join(w['name'] for w in dropped)}"
+                   if dropped else ""))
+        else:
+            say(f"{both} in every sample of every window")
     picks = [w["idx"] for w in wins]
     x, lw, f_k, mbar = solve(wins, picks, beta)
     ov = mbar.compute_overlap()["matrix"]
@@ -279,22 +360,25 @@ def main():
         if r["at_edge"]:
             return (f"the way down ends at the edge of the map, {r['drop']:.2f} kcal/mol below the highest point: no "
                     f"closed basin on this map")
-        return (f"product - reactant {r['dF']:+.2f}, highest point {r['barrier']:+.2f}, depth {r['depth']:.2f} "
+        return (f"product - {rname} {r['dF']:+.2f}, highest point {r['barrier']:+.2f}, depth {r['depth']:.2f} "
                 f"kcal/mol")
 
+    # a reactant's bin at the edge of the map is not the reactant's minimum, and F above it is no reaction free energy
+    rname = "R" if res and res["r_edge"] else "reactant"
     if res is None:
         say("the map has no reactant bin, or does not connect it with the product of the scan")
     else:
         say(f"reactant (the lowest bin of its region on this map): {where(res['r'])}"
-            + ("; at the edge of the map: the reactant's basin goes on beyond the windows, and F is measured from this "
-               "bin, not from the reactant's minimum" if res["r_edge"] else ""))
+            + ("; at the edge of the map: the reactant's basin goes on beyond the windows. F is measured from this "
+               "bin, R, which is not the reactant's minimum: product - R is not the reaction free energy"
+               if res["r_edge"] else ""))
         say(f"from the scan's product ({p0[0]:.2f}, {p0[1]:+.2f} A) the way down ends at {where(res['m'])}, "
             + ("a local minimum inside the map, in the product's region" if res["basin"] else
                "in the product's region but at the edge of the sampled map: the floor may lie beyond the windows, NO "
                "closed basin on this map" if res["inside"] else
                "outside the product's region: NO product basin on this map"))
         if res["inside"]:
-            say(f"product - reactant {res['dF']:+.2f} kcal/mol; highest point of the path between them "
+            say(f"product - {rname} {res['dF']:+.2f} kcal/mol; highest point of the path between them "
                 f"{where(res['s'])}, {res['barrier']:+.2f}; "
                 + (f"depth of the product below it {res['depth']:.2f} kcal/mol" if res["basin"] else
                    f"the product's bin {res['drop']:.2f} below it (not a depth: the bin is at the edge)"))
@@ -304,7 +388,8 @@ def main():
                 + (f"; the way down ended at the edge of the map in the product's region in "
                    f"{int((boot[:, 4] * (1 - boot[:, 0])).sum())}" if (boot[:, 4] * (1 - boot[:, 0])).any() else "")
                 + (f" ({a.bootstrap - len(boot)} without a connected map)" if len(boot) < a.bootstrap else ""))
-            for k, name in ((1, "product - reactant"), (2, "highest point - reactant"), (3, "depth (0 without a basin)")):
+            for k, name in ((1, f"product - {rname}"), (2, f"highest point - {rname}"),
+                            (3, "depth (0 without a basin)")):
                 v = boot[boot[:, 0] > 0, k] if k < 3 else boot[:, k]
                 if len(v) > 1:
                     say(f"  bootstrap: {name} {v.mean():+.2f} +- {v.std(ddof=1):.2f} (2.5-97.5 %: "
@@ -344,14 +429,29 @@ def main():
         say(f"product basin in {len(passed)} of the {len(checks)} checks ("
             + "; ".join(f"{c}: {'yes' if ok else 'no'}" for c, ok in checks) + "): "
             + ("a free-energy minimum on this map" if len(passed) == len(checks) else
-               "not shown to be a free-energy minimum by these samples"))
+               "not shown to be a free-energy minimum by these samples")
+            + (f" (the map of {both}; {h_} left both in {len(offw)} windows, a state this map does not hold)"
+               if offw else ""))
     for w, s in free:
-        prod = ((s[:, 1] - reg.p[0]) * reg.s1 > 0) & ((s[:, 2] - reg.p[1]) * reg.s2 > 0)
+        on = bonded(w["names"], s, tr, a.bonded) if tr else None
+        on = np.ones(len(s), bool) if on is None else on
+        prod = ((s[:, 1] - reg.p[0]) * reg.s1 > 0) & ((s[:, 2] - reg.p[1]) * reg.s2 > 0) & on
         left = np.flatnonzero(~prod)
-        say(f"{w['name']} (no restraints, from {w['start']}): " + (f"left the product's region at {s[left[0], 0]:.2f} ps "
-            f"(xi1 {s[left[0], 1]:.2f}, xi2 {s[left[0], 2]:+.2f} A); in it {100 * prod.mean():.0f} % of "
-            f"{s[-1, 0]:.1f} ps" if left.size else f"stayed in the product's region for all {s[-1, 0]:.1f} ps "
-            f"(xi1 {s[:, 1].min():.2f}-{s[:, 1].max():.2f}, xi2 {s[:, 2].min():+.2f} to {s[:, 2].max():+.2f} A)"))
+        off = np.flatnonzero(~on)
+        if not left.size:
+            how = (f"stayed in the product's region for all {s[-1, 0]:.1f} ps (xi1 {s[:, 1].min():.2f}-"
+                   f"{s[:, 1].max():.2f}, xi2 {s[:, 2].min():+.2f} to {s[:, 2].max():+.2f} A)")
+        elif off.size and s[off[0], 0] - s[left[0], 0] <= 0.2:
+            # on the way to another atom xi2 can cross the region's edge a little before H is 1.5 A from both
+            back, near = returns(on, s[1, 0] - s[0, 0]), partner(w["names"], s[~on], tr)
+            how = (f"{h_} left {d_} and {a_} at {s[off[0], 0]:.2f} ps, bonded to neither in {100 * (~on).mean():.0f} % "
+                   f"of {s[-1, 0]:.1f} ps, " + (f"back {back} times" if back else "not back")
+                   + (f", nearest recorded {near}" if near else ", no other distance of it recorded"))
+        else:
+            how = (f"left the product's region at {s[left[0], 0]:.2f} ps (xi1 {s[left[0], 1]:.2f}, xi2 "
+                   f"{s[left[0], 2]:+.2f} A)")
+        say(f"{w['name']} (no restraints, from {w['start']}): {how}; in the product's region"
+            + (f" with {both}" if tr else "") + f" {100 * prod.mean():.0f} % of {s[-1, 0]:.1f} ps")
         # where it ended, in every distance recorded: xi2 alone does not tell where the proton went
         end = s[s[:, 0] > s[-1, 0] - 1.0]
         say("  its last ps: " + ", ".join(f"{n} {end[:, c].mean():.2f}" for c, n in enumerate(w["names"]) if c)

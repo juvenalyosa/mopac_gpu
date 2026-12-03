@@ -773,8 +773,8 @@ the free energy at 300 K needs sampling. `qmmm_umbrella.py` runs umbrella sampli
    - steps of 0.5 fs (see the time step above), 300 K, friction 1/ps, random seeds from the window's name;
    - harmonic restraints set by the plan, `--k1` = 1000 and `--k2` = 250 kJ/mol/Å², which give spreads of 0.05 and
      0.1 Å at 300 K, half the grid's steps;
-   - `--equil-ps` and then `--prod-ps`, the coordinates and the scan's watched distances (plus `--watch`) recorded
-     every 5 fs.
+   - `--equil-ps` and then `--prod-ps`, the coordinates and the scan's watched distances (plus `--watch`, and D–H and
+     H–A of a second coordinate D–H–A) recorded every 5 fs.
 
    Each ps goes to `umbrella/<window>.npz` with positions and velocities. A run that stops goes on from there, and a
    longer `--prod-ps` extends the windows already done. An SCF that does not converge is started afresh at the
@@ -789,12 +789,17 @@ the free energy at 300 K needs sampling. `qmmm_umbrella.py` runs umbrella sampli
    - The lowest bin of the product's region is not the product: that region also holds the slope below the saddle. On
      a test surface with a basin 0.55 kcal/mol deep, that bin lay on the slope, and the depth came out zero even on the
      exact F.
+   - For a second coordinate d(D–H) − d(H–A), samples with H bonded to neither D nor A (both distances above 1.5 Å,
+     `--bonded`) are left out, and so are windows with less than 1 ps left. In that state ξ2 no longer says where H is
+     between D and A (second session below). The summary names those windows, and the map is then the free energy of
+     the state with H bonded to D or A.
    - Uncertainties come from a bootstrap that resamples 1-ps blocks of each window (`--block-ps`).
    - The result counts as a free-energy minimum only when the product has a basin in five checks: all the production;
      at least 95 % of 100 bootstrap resamplings whose map connects, with at least 80 % connecting; each half of the
      production; and bins twice as large.
-   - For each trajectory without restraints it reports when it left the product's region, and every recorded
-     distance in its last ps.
+   - For each trajectory without restraints it reports when it left the product's region or H left both D and A,
+     and every recorded distance in its last ps.
+   - A reactant's bin at the edge of the map is called R: F above it is not a reaction free energy.
 
 Test of the analysis on synthetic surfaces (Metropolis samples of a known F in 49 windows like these, `k1`/`k2` as
 above, ~70 decorrelated samples per window in 10 ps and ~130 in 20 ps):
@@ -842,8 +847,36 @@ free trajectories of 2 + 10 ps, with no SCF started afresh.
 - Free trajectories from the product: three went back to the reactant within 0.3–1.6 ps (ξ1 ≈ 2.5 Å, the proton on
   Ser195) and stayed for the rest of the 12 ps. The fourth kept the OG–C bond (ξ1 ≈ 1.40 Å) for all 12 ps. From about
   4.5 ps on, the proton was ~2.3 Å from OG and 2.0–2.4 Å from NE2. The C–N bond of Lys15 to residue 16 went from 1.5 to
-  1.7–2.0 Å (0.5-ps means). Where the proton went was not recorded; the notebook now records its distances to
-  I:16 N and I:15 O.
+  1.7–2.0 Å (0.5-ps means). Where the proton went was not recorded; the second session recorded it.
+
+**Second session** (cc633a48, T4, continuing the first run's folder): the 8 windows on to the product and 4 more free
+trajectories, 2 + 10 ps each, with no SCF started afresh. Four workers took 0.173–0.177 s per step each, about 23
+steps/s in all, about 3.5 h. HG–I:16 N, HG–I:15 O and NE2–I:16 N were recorded as well (`--watch`).
+- In the three windows centred at ξ2 = +0.9 (u8_10, u9_10, u10_10) the proton went on from His57 NE2 to the N of
+  Ala16 (HG–N 1.08 Å) at 1.7, 5.5 and 6.2 ps, and was not back for as long as 0.1 ps in the rest of the 12 ps. The
+  C–N bond of Lys15 to Ala16 went from 1.5 to 1.65–1.9 Å (0.5-ps means). In the other 27 windows (centres up to
+  ξ2 = +0.7) the proton stayed on OG or NE2.
+- Free trajectories: one of the 4 new ones (free6) did the same at 1.0 ps (HG–N 1.06 Å) and stayed for the 11 ps left.
+  free2 of the first run also left OG and NE2, at 4.4 ps (HG more than 1.5 Å from both for the rest, C–N 1.74 Å in
+  its last ps); where HG went was not recorded there. The other six went back to the reactant within 0.3–2.1 ps.
+- With the proton on Ala16, ξ2 no longer says where it is between OG and NE2. In the windows it stayed near
+  ξ2 = +0.72 (the restraint pulled toward +0.9), next to the adduct's floor; in free6 near +0.2 (OG–H 2.3, H–NE2
+  2.1 Å). The analysis of that session (cc633a48) mixed both states in one map and gave 5 of 5 with a depth of 1.23
+  kcal/mol; the one-way change gave u9_10 and u10_10 statistical inefficiencies of 282 and 266 samples.
+- The rule for H bonded to neither D nor A (above) fixes that. The cut at 1.5 Å counted as bonded to neither 99.9 %
+  of the samples with HG–N below 1.3 Å. With the proton between OG and NE2 (OG–H + H–NE2 at most 3.0 Å) the shorter
+  of the two distances was never above 1.37 Å, so no such sample was left out.
+- MBAR, with the proton on OG or NE2 (29 windows; u8_10 left out): the walk down from the scan's product ended at
+  (1.475, +0.65), inside the map, 1.02 kcal/mol below the saddle at (1.675, +0.15). Block bootstrap: depth
+  1.04 ± 0.07 kcal/mol (2.5–97.5 %: 0.91–1.16), a basin in 100 of 100 resamplings; halves 1.08 and 0.98; bins twice as
+  large 0.74. 5 of 5 checks.
+- WHAM on 0.01 × 0.02 Å bins, the same samples: the floor at (1.525, +0.45), 1.09 kcal/mol below the same saddle;
+  200 block resamplings: 1.10 ± 0.06, a basin with an interior bin in all 200. With the Ala16 samples it gave 1.19.
+- So, on this map of the state with the proton on Ser195 OG or His57 NE2, the adduct is a local free-energy minimum
+  about 1.0–1.1 kcal/mol below the saddle back to the reactant (one replica, PM7, 10 ps per window). The step of the
+  proton on to Ala16 is not on this map; whether the adduct is a minimum with respect to that step was not measured.
+- The reactant's bin, (2.125, −0.65), is still at the edge: product − R, +14.3 kcal/mol, is not a reaction free
+  energy.
 
 ## Validation
 

@@ -27,7 +27,8 @@ system), now with the bonds to hydrogen constrained outside the QM region and ri
 the QM/MM force and harmonic restraints on the two coordinates (--k1, --k2, kJ/mol/A^2), and runs Langevin dynamics
 (--dt, --temperature, friction 1/ps) in its share of the windows not finished yet (every --workers-th of them): from
 the scan's structure, --equil-ps and then --prod-ps, every atom moving.  Every --every steps it records the two
-coordinates, the distances the scan watched and those of --watch, and every ps it writes them, with the positions and
+coordinates, the distances the scan watched, those of --watch and, for a second coordinate D-H-A, D-H and H-A (by
+them umbrella_fes.py tells whether H is still bonded to D or A), and every ps it writes them, with the positions and
 velocities, to umbrella/<window>.npz; a window already there goes on from its last ps (with a new random seed and the
 distances it recorded before), a finished one is skipped.  An SCF that does not converge is started afresh at the
 current structure and the steps are run again from there.
@@ -130,7 +131,8 @@ def plan(a):
     # the free energy from there
     pr = next(r for r in rows if r["window"] == product) if product else g[path[-1]]
     out = dict(product=a.product, step1=s1, step2=s2, origin=[d0, e0], path=[g[p]["window"] for p in path],
-               product_window=product, product_xi=[pr["d"], pr["d2"]], band=a.band, local=a.local, windows=windows)
+               product_window=product, product_xi=[pr["d"], pr["d2"]], band=a.band, local=a.local,
+               scan2=sa["scan2"], windows=windows)
     with open(os.path.join(a.dir, "umbrella_windows.json"), "w") as fh:
         json.dump(out, fh, indent=1)
     outside = sum(1 for i, j in cells if not (0 <= i <= last and 0 <= j <= m))
@@ -171,6 +173,11 @@ def run(a):
     for n, c in enumerate(coords):
         system.addForce(restraint(c, n))
     pairs = [p for p in (sa["watch"] + "," + a.watch).split(",") if p.strip()]
+    # a second coordinate D-H-A also records D-H and H-A: umbrella_fes.py tells by them whether H is bonded to either
+    tri = sa["scan2"].split("-")
+    if len(tri) == 3:
+        pairs += [p for p in (f"{tri[0]}-{tri[1]}", f"{tri[1]}-{tri[2]}")
+                  if p not in pairs and "-".join(p.split("-")[::-1]) not in pairs]
     print(f"worker {a.worker} of {a.workers}: QM region {len(qm)} atoms + {len(qmmm.region.links)} link atoms, charge "
           f"{qcharge}; {system.getNumConstraints()} constraints", flush=True)
     out = os.path.join(a.dir, "umbrella")
