@@ -120,6 +120,7 @@ and run the cells in order (the build takes about 10 minutes):
 | [`colab/materials_gpu_a100_colab.ipynb`](https://colab.research.google.com/github/juvenalyosa/mopac_gpu/blob/main/colab/materials_gpu_a100_colab.ipynb) | Solids: device hcore, Fock and gradient against the CPU, the 512-576-atom cells, `FORCE`, `DRC`, MOZYME with `Tv`, `SMEAR`, C.I. gradients and the test suite; options at the top of the notebook. |
 | [`colab/paper_benchmarks_colab.ipynb`](https://colab.research.google.com/github/juvenalyosa/mopac_gpu/blob/main/colab/paper_benchmarks_colab.ipynb) | The complete benchmark suite of the tables above (MOZYME, methods, COSMO, optimization, dynamics, frequencies, solids, QM/MM, comparison with MOPAC 23.1.2); keeps results on Google Drive and resumes an interrupted session. |
 | [`colab/mozyme_diagg_profile_colab.ipynb`](https://colab.research.google.com/github/juvenalyosa/mopac_gpu/blob/main/colab/mozyme_diagg_profile_colab.ipynb) | Profiling and validation of the MOZYME SCF: CPU-vs-GPU timings, the acceptance test, all semiempirical methods, long optimizations and dynamics. |
+| [`colab/edensitydock_dg_colab.ipynb`](https://colab.research.google.com/github/juvenalyosa/mopac_gpu/blob/main/colab/edensitydock_dg_colab.ipynb) | EDensityDock binding-free-energy protocol on CASF-2016: builds GPU MOPAC, prepares ionized reference pockets, runs PM7/COSMO single points and H-only relaxations, and compares against experimental ΔG (inputs supplied via Google Drive). |
 
 ---
 
