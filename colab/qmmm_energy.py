@@ -1031,7 +1031,8 @@ def _load_qmmm_backend():
 
 def _qm_vacuum_energy_kcal(mopac_api, libmopac: str, atomic_numbers, xyz_A,
                            charge: int, model: int = DEFAULT_QM_MODEL,
-                           tolerance: float = DEFAULT_QM_TOLERANCE) -> float:
+                           tolerance: float = DEFAULT_QM_TOLERANCE):
+    """Return (PM7 heat of formation in kcal/mol, Mulliken charges of atoms)."""
     import numpy as np
     session = mopac_api.QMSession(libmopac, list(atomic_numbers),
                                   np.asarray(xyz_A, float), charge=int(charge),
@@ -1039,7 +1040,8 @@ def _qm_vacuum_energy_kcal(mopac_api, libmopac: str, atomic_numbers, xyz_A,
     try:
         heat, _gq, _gm = session.step(np.asarray(xyz_A, float),
                                       np.zeros((0, 3)), np.zeros(0))
-        return float(heat)
+        charges = [float(v) for v in np.asarray(session.qm_charges, float)]
+        return float(heat), charges
     finally:
         session.close()
 
@@ -1209,6 +1211,7 @@ def compute_pose_qmmm_energy(
     ligand_charge: int | None = None,
     ph: float = DEFAULT_PH,
     ligand_forcefield: str = "auto",
+    ligand_charge_model: str = "pm7",
     qm_model: int = DEFAULT_QM_MODEL,
     qm_tolerance: float = DEFAULT_QM_TOLERANCE,
     minimize: bool = True,
@@ -1229,6 +1232,10 @@ def compute_pose_qmmm_energy(
 ) -> dict[str, Any]:
     """Compute an optional single-pose QM/MM-GBSA/PBSA binding energy."""
     mode = _normalize_mode(mode)
+    lcm = str(ligand_charge_model or "pm7").strip().lower()
+    if lcm not in ("pm7", "mm"):
+        raise ValueError("ligand_charge_model debe ser 'pm7' o 'mm'")
+    ligand_charge_model = lcm
     rd = Path(str(run_dir)).expanduser()
     pose_rank = int(pose_rank)
     pose_pdb = rd / "results" / "top_poses" / f"top_{pose_rank}.pdb"
@@ -1281,6 +1288,7 @@ def compute_pose_qmmm_energy(
         "pb_margin_A": float(pb_margin_A),
         "pb_probe_radius_A": float(pb_probe_radius_A),
         "ph": float(ph), "ligand_forcefield": ligand_forcefield,
+        "ligand_charge_model": ligand_charge_model,
         "ligand_charge": ligand_charge,
         "sidecar_sdf": sidecar_sdf.is_file(),
         "receptor_pdb": str(rec),
@@ -1410,9 +1418,16 @@ def compute_pose_qmmm_energy(
     # QM ligand in vacuum (same PM7 model/tolerance)
     lig_numbers = [int(a.GetAtomicNum()) for a in ligand_mol.GetAtoms()]
     lig_xyz_opt = xyz_opt[lig_indices]
-    e_lig_gas = _qm_vacuum_energy_kcal(
+    e_lig_gas, pm7_lig_charges_list = _qm_vacuum_energy_kcal(
         mopac_api, lib, lig_numbers, lig_xyz_opt,
         charge=ligand_info["formal_charge"], model=qm_model, tolerance=qm_tolerance)
+    pm7_lig_charges = np.asarray(pm7_lig_charges_list, dtype=float)
+    if len(pm7_lig_charges) != n_lig:
+        raise RuntimeError(
+            f"MOPAC devolvió {len(pm7_lig_charges)} cargas PM7 para {n_lig} átomos del ligando")
+    charges_solv = charges_final.copy()
+    if ligand_charge_model == "pm7":
+        charges_solv[lig_indices] = pm7_lig_charges
     # Receptor MM gas energy (same ff, same coordinates)
     prot_system = ff.createSystem(pmod.topology, nonbondedMethod=app.NoCutoff,
                                   constraints=None)
@@ -1442,6 +1457,12 @@ def compute_pose_qmmm_energy(
             "n_link_atoms": qmmm_res["n_link_atoms"],
             "ron_A": qmmm_res["ron_A"], "roff_A": qmmm_res["roff_A"],
         },
+        "ligand_charges": {
+            "model": ligand_charge_model,
+            "pm7_mulliken_sum_e": float(pm7_lig_charges.sum()),
+            "pm7_mulliken_charges_e": [float(v) for v in pm7_lig_charges],
+            "mm_charge_sum_e": float(charges_final[lig_indices].sum()),
+        },
     }
     summary: dict[str, Any] = {
         "delta_e_interaction_gas_kcal_mol": e_int,
@@ -1455,6 +1476,7 @@ def compute_pose_qmmm_energy(
         "t_delta_s_included": False,
         "qm_method": "PM7",
         "qm_region": "ligand",
+        "ligand_charge_model": ligand_charge_model,
         "n_qm_atoms": int(n_lig),
         "n_receptor_atoms": int(n_prot),
     }
@@ -1463,17 +1485,17 @@ def compute_pose_qmmm_energy(
     if mode in ("gbsa", "both"):
         notify("evaluando solvatación GBSA (OBC2/ACE) de complejo, receptor y ligando")
         g_c = _gbsa_energy_kcal(
-            charges_final, params, xyz_opt, plat_obj, plat_props,
+            charges_solv, params, xyz_opt, plat_obj, plat_props,
             solvent_dielectric=solvent_dielectric,
             solute_dielectric=solute_dielectric,
             ionic_strength_M=ionic_strength_M)
         g_r = _gbsa_energy_kcal(
-            charges_final[:n_prot], params[:n_prot], xyz_opt[:n_prot],
+            charges_solv[:n_prot], params[:n_prot], xyz_opt[:n_prot],
             plat_obj, plat_props, solvent_dielectric=solvent_dielectric,
             solute_dielectric=solute_dielectric,
             ionic_strength_M=ionic_strength_M)
         g_l = _gbsa_energy_kcal(
-            charges_final[n_prot:], params[n_prot:], xyz_opt[n_prot:],
+            charges_solv[n_prot:], params[n_prot:], xyz_opt[n_prot:],
             plat_obj, plat_props, solvent_dielectric=solvent_dielectric,
             solute_dielectric=solute_dielectric,
             ionic_strength_M=ionic_strength_M)
@@ -1491,7 +1513,8 @@ def compute_pose_qmmm_energy(
         if mode == "gbsa":
             summary["delta_g_kcal_mol"] = dg_bind
             summary["delta_g_model"] = (
-                f"QM/MM-GBSA (PM7/ff14SB/{ligand_ff_name}-OBC2, sin entropía)")
+                f"QM/MM-GBSA (PM7/ff14SB/{ligand_ff_name}-OBC2, "
+                f"cargas ligando {ligand_charge_model}, sin entropía)")
 
     # ---------------- PBSA ----------------
     if mode in ("pbsa", "both"):
@@ -1503,7 +1526,7 @@ def compute_pose_qmmm_energy(
                 ("receptor", slice(0, n_prot), pmod.topology),
                 ("ligand", slice(n_prot, None), lig_top)):
             xyz_sub = xyz_opt[sl]
-            q_sub = charges_final[sl]
+            q_sub = charges_solv[sl]
             rad_sub = radii_A[sl]
             pb = solve_linear_pb(
                 xyz_sub, q_sub, rad_sub, spacing_A=pb_spacing_A,
@@ -1550,18 +1573,21 @@ def compute_pose_qmmm_energy(
         if mode == "pbsa":
             summary["delta_g_kcal_mol"] = dg_bind_pb
             summary["delta_g_model"] = (
-                f"QM/MM-PBSA (PM7/ff14SB/{ligand_ff_name}-PB, sin entropía)")
+                f"QM/MM-PBSA (PM7/ff14SB/{ligand_ff_name}-PB, "
+                f"cargas ligando {ligand_charge_model}, sin entropía)")
         elif mode == "both":
             # For convenience keep GBSA as the preferred headline value and
             # expose PBSA alongside it.
             summary["delta_g_kcal_mol"] = summary.get("delta_g_qmmm_gbsa_kcal_mol")
             summary["delta_g_model"] = (
                 f"QM/MM-GBSA/PBSA (PM7/ff14SB/{ligand_ff_name}, "
-                "sin entropía; headline = GBSA)")
+                f"cargas ligando {ligand_charge_model}, sin entropía; headline = GBSA)")
 
     note = (
         "Energía de unión QM/MM (PM7 sobre el ligando embebido en cargas MM "
-        "del receptor) + solvatación implícita; punto final sobre una sola "
+        "del receptor; por defecto las cargas parciales del ligando en GBSA/PBSA "
+        "son Mulliken PM7 del propio MOPAC, o del campo de fuerza con "
+        "ligand_charge_model='mm') + solvatación implícita; punto final sobre una sola "
         "geometría, sin entropía configuracional/traslacional/rotacional ni "
         "término vibracional. El valor es una estimación de punto final, no "
         "una afinidad absoluta calibrada. PBSA usa un solver PB linealizado "
@@ -1583,6 +1609,7 @@ def compute_pose_qmmm_energy(
         "qm_tolerance": float(qm_tolerance),
         "qm_method": "PM7",
         "ligand_forcefield": ligand_ff_name,
+        "ligand_charge_model": ligand_charge_model,
         "protein_forcefield": "Amber14/ff14SB",
         "ligand_prep": ligand_info,
         "protein_prep": protein_info,
@@ -1642,6 +1669,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ph", type=float, default=DEFAULT_PH)
     ap.add_argument("--ligand-forcefield", default="auto",
                     choices=["auto", "gaff", "smirnoff"])
+    ap.add_argument("--ligand-charge-model", default="pm7", choices=["pm7", "mm"],
+                    help="cargas parciales del ligando en GBSA/PBSA: PM7 Mulliken (defecto) o del force field")
     ap.add_argument("--qm-model", type=int, default=DEFAULT_QM_MODEL)
     ap.add_argument("--qm-tolerance", type=float, default=DEFAULT_QM_TOLERANCE)
     ap.add_argument("--no-minimize", action="store_true")
@@ -1668,6 +1697,7 @@ def main(argv: list[str] | None = None) -> int:
             libmopac=args.libmopac, receptor_pdb=args.receptor,
             ligand_charge=args.ligand_charge, ph=args.ph,
             ligand_forcefield=args.ligand_forcefield,
+            ligand_charge_model=args.ligand_charge_model,
             qm_model=args.qm_model, qm_tolerance=args.qm_tolerance,
             minimize=not args.no_minimize, minimize_max_iterations=args.min_iterations,
             minimize_restraint_k=args.min_restraint,

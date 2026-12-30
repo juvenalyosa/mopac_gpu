@@ -136,6 +136,8 @@ def main(argv=None) -> int:
     ap.add_argument("--ligand-forcefield", default="smirnoff",
                     choices=["auto", "gaff", "smirnoff"],
                     help="smirnoff = OpenFF 2.1.0/MMFF94 (rápido, sin AM1-BCC/sqm)")
+    ap.add_argument("--ligand-charge-model", default="pm7", choices=["pm7", "mm"],
+                    help="cargas parciales del ligando en GBSA/PBSA (pm7 = Mulliken PM7)")
     ap.add_argument("--platform", default="auto")
     ap.add_argument("--require-gpu", action="store_true")
     ap.add_argument("--min-iter", type=int, default=100)
@@ -180,7 +182,8 @@ def main(argv=None) -> int:
 
     run_tag = (f"mode={args.mode};min={args.min_iter};restr={args.min_restraint};"
                f"pb={args.pb_spacing};pbmax={args.pb_max_iter};ions={args.ionic_strength};"
-               f"ph={args.ph};lig={args.ligand_mode};ligff={args.ligand_forcefield}")
+               f"ph={args.ph};lig={args.ligand_mode};ligff={args.ligand_forcefield};"
+               f"ligq={args.ligand_charge_model}")
     n_ok = n_skip = n_fail = 0
     for idx, pdb in enumerate(cases, 1):
         out_json = results / f"{pdb}.json"
@@ -214,6 +217,7 @@ def main(argv=None) -> int:
                 str(run_dir), pose_rank=1, mode=args.mode,
                 platform=args.platform, require_gpu=args.require_gpu,
                 ph=args.ph, ligand_forcefield=args.ligand_forcefield,
+                ligand_charge_model=args.ligand_charge_model,
                 minimize=(args.min_iter > 0),
                 minimize_max_iterations=args.min_iter,
                 minimize_restraint_k=args.min_restraint,
