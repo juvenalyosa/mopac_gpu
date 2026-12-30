@@ -171,15 +171,20 @@ def main(argv=None) -> int:
     print(f"casos={len(cases)} mode={args.mode} min_iter={args.min_iter} "
           f"pb_spacing={args.pb_spacing} obabel={obabel}", flush=True)
 
+    run_tag = (f"mode={args.mode};min={args.min_iter};restr={args.min_restraint};"
+               f"pb={args.pb_spacing};pbmax={args.pb_max_iter};ions={args.ionic_strength};"
+               f"ph={args.ph};lig={args.ligand_mode}")
     n_ok = n_skip = n_fail = 0
     for idx, pdb in enumerate(cases, 1):
         out_json = results / f"{pdb}.json"
         if out_json.is_file() and not args.force:
             try:
                 old = json.loads(out_json.read_text(encoding="utf-8"))
-                if (old.get("status") == "ok"
-                        and old.get("runner_mode") == args.mode
-                        and old.get("protocol") == args.mode):
+                same_tag = (old.get("runner_tag") == run_tag
+                            or (old.get("runner_tag") is None
+                                and old.get("runner_mode") == args.mode
+                                and old.get("protocol") == args.mode))
+                if old.get("status") == "ok" and same_tag:
                     print(f"[{idx}/{len(cases)}] {pdb}: ya existe -> skip", flush=True)
                     n_skip += 1
                     continue
@@ -213,6 +218,7 @@ def main(argv=None) -> int:
             res["status"] = "ok"
             res["runner_mode"] = args.mode
             res["protocol"] = args.mode
+            res["runner_tag"] = run_tag
             res["elapsed_s"] = round(time.time() - t0, 2)
             row = manifest.get(pdb, {})
             for k in ("expt_pK", "expt_delta_g_kcal_mol", "heavy_atoms",
@@ -230,13 +236,14 @@ def main(argv=None) -> int:
         except LigandPrepError as exc:
             rec = {"pdb": pdb, "status": "ligand_prep_failed",
                    "runner_mode": args.mode, "protocol": args.mode,
+                   "runner_tag": run_tag,
                    "error": str(exc), "elapsed_s": round(time.time() - t0, 2)}
             _write_json_atomic(out_json, rec)
             print(f"  [{idx}/{len(cases)}] {pdb}: ligand_prep_failed ({exc})", flush=True)
             n_fail += 1
         except Exception as exc:
             rec = {"pdb": pdb, "status": "error", "runner_mode": args.mode,
-                   "protocol": args.mode, "error": str(exc),
+                   "protocol": args.mode, "runner_tag": run_tag, "error": str(exc),
                    "traceback": traceback.format_exc()[-2000:],
                    "elapsed_s": round(time.time() - t0, 2)}
             _write_json_atomic(out_json, rec)
