@@ -1068,18 +1068,27 @@ def _qmmm_complex_energy_kcal(openmm_mopac, mm, unit, system, topology,
         system, topology, positions, qm_idx, qm_charge=int(qm_charge),
         libmopac=libmopac, ron=ron, roff=roff, model=int(model),
         tolerance=float(tolerance), pme=False, pme_gpu=False)
-    context = mm.Context(system, mm.VerletIntegrator(0.001), platform_obj, platform_props)
-    context.setPositions(positions)
-    state = context.getState(getEnergy=True)
-    e_kj = state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
-    return {
-        "energy_kcal": float(e_kj) * KJ_TO_KCAL,
-        "pm7_heat_kcal": float(qmmm.last.get("heat", float("nan"))),
-        "n_mm_charges": int(qmmm.last.get("n_mm", 0)),
-        "n_link_atoms": len(qmmm.region.links),
-        "ron_A": ron,
-        "roff_A": roff,
-    }
+    try:
+        context = mm.Context(system, mm.VerletIntegrator(0.001), platform_obj, platform_props)
+        context.setPositions(positions)
+        state = context.getState(getEnergy=True)
+        e_kj = state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
+        return {
+            "energy_kcal": float(e_kj) * KJ_TO_KCAL,
+            "pm7_heat_kcal": float(qmmm.last.get("heat", float("nan"))),
+            "n_mm_charges": int(qmmm.last.get("n_mm", 0)),
+            "n_link_atoms": len(qmmm.region.links),
+            "ron_A": ron,
+            "roff_A": roff,
+        }
+    finally:
+        # MOPAC's Fortran API keeps global arrays alive until finalize; close
+        # the session so a later case in the same Python process can start a
+        # fresh QMSession without "already allocated variable 'geo'".
+        try:
+            qmmm.session.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
