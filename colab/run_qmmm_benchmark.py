@@ -26,6 +26,10 @@ import time
 import traceback
 from pathlib import Path
 
+# Colab sets MPLBACKEND to the Jupyter inline backend, which does not exist
+# inside the isolated conda environment; force Agg before any import.
+os.environ["MPLBACKEND"] = "Agg"
+
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))

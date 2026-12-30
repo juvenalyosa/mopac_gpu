@@ -43,6 +43,11 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+# Colab/Jupyter exports a matplotlib backend path that may not exist inside
+# an isolated conda environment; force the non-interactive Agg backend.
+if "matplotlib_inline" in os.environ.get("MPLBACKEND", ""):
+    os.environ["MPLBACKEND"] = "Agg"
+
 CACHE_VERSION = 1
 KCAL_TO_KJ = 4.184
 KJ_TO_KCAL = 1.0 / KCAL_TO_KJ
@@ -404,6 +409,27 @@ def _prepare_protein(receptor_pdb: Path, ph: float = DEFAULT_PH):
 
     ff_amber = app.ForceField("amber14-all.xml")
     mod = app.Modeller(top0, pos0)
+    standard_aa = {
+        "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS",
+        "ILE", "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP",
+        "TYR", "VAL",
+    }
+    isolated_residues = []
+    try:
+        chains = list(mod.topology.chains())
+        if len(chains) > 1:
+            for chain in chains:
+                residues = list(chain.residues())
+                if len(residues) == 1 and residues[0].name in standard_aa:
+                    isolated_residues.append(residues[0])
+        if isolated_residues:
+            names = [f"{r.name} {r.chain.id}:{r.id}" for r in isolated_residues]
+            mod.delete([a for r in isolated_residues for a in r.atoms()])
+            warnings.append(
+                "residuo(s) aislado(s) de una sola cadena eliminado(s) del receptor: "
+                + ", ".join(names))
+    except Exception:
+        isolated_residues = []
     try:
         mod.addHydrogens(ff_amber, pH=float(ph))
     except Exception as exc:
@@ -415,6 +441,8 @@ def _prepare_protein(receptor_pdb: Path, ph: float = DEFAULT_PH):
         "missing_atoms_added": missing_atoms,
         "protein_atoms": mod.topology.getNumAtoms(),
         "protein_residues": mod.topology.getNumResidues(),
+        "isolated_residues_removed": [
+            f"{r.name} {r.chain.id}:{r.id}" for r in isolated_residues],
         "ph": float(ph),
     }
     return mod, info, warnings
