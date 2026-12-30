@@ -739,6 +739,11 @@ def _gbsa_energy_kcal(charges, params, xyz_A, platform_obj, platform_props,
         solventDielectric=float(solvent_dielectric),
         soluteDielectric=float(solute_dielectric),
         SA=sa, cutoff=cutoff_nm, kappa=_kappa_nm_inv(ionic_strength_M))
+    if cutoff_nm is not None:
+        force.setNonbondedMethod(mm.CustomGBForce.CutoffNonPeriodic)
+        force.setCutoffDistance(float(cutoff_nm) * unit.nanometer)
+    else:
+        force.setNonbondedMethod(mm.CustomGBForce.NoCutoff)
     for q, p in zip(charges, params):
         force.addParticle([float(q), float(p[0]), float(p[1])])
     force.finalize()
@@ -1130,6 +1135,10 @@ def _minimize_complex(ff, topology, xyz_A, charges, params, mm, app, unit,
         solventDielectric=float(solvent_dielectric),
         soluteDielectric=float(solute_dielectric), SA="ACE",
         cutoff=cutoff_nm, kappa=_kappa_nm_inv(ionic_strength_M))
+    # OpenMM CUDA requires every nonbonded force to agree on cutoffs; match
+    # the CutoffNonPeriodic settings of the MM NonbondedForce.
+    gb.setNonbondedMethod(mm.CustomGBForce.CutoffNonPeriodic)
+    gb.setCutoffDistance(float(cutoff_nm) * unit.nanometer)
     for i in range(topology.getNumAtoms()):
         q = nb.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
         gb.addParticle([float(q), float(params[i][0]), float(params[i][1])])
