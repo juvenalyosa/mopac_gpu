@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import json
 import os
 import shutil
@@ -245,6 +246,7 @@ def main(argv=None) -> int:
                   f"dG_PB = {s.get('delta_g_qmmm_pbsa_kcal_mol')} "
                   f"ff={res.get('ligand_forcefield')}", flush=True)
             n_ok += 1
+            gc.collect()
         except LigandPrepError as exc:
             rec = {"pdb": pdb, "status": "ligand_prep_failed",
                    "runner_mode": args.mode, "protocol": args.mode,
@@ -262,6 +264,7 @@ def main(argv=None) -> int:
             print(f"  [{idx}/{len(cases)}] {pdb}: ERROR {type(exc).__name__}: {exc}",
                   flush=True)
             n_fail += 1
+            gc.collect()
 
     # Summary CSV from all per-case JSONs in results/
     rows = []

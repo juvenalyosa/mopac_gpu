@@ -66,6 +66,13 @@ DEFAULT_PB_MAX_ITER = 1200
 DEFAULT_PB_TOL = 1.0e-4
 DEFAULT_PB_PROBE_A = 0.0
 MAX_PB_GRID_POINTS = 4_000_000
+_MOPAC_CPU_FALLBACK = False
+
+
+def _is_mopac_init_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return ("mozyme_qmmm_init failed" in msg or "no QM/MM session is open" in msg
+            or "already allocated variable" in msg or "mozyme_qmmm_step" in msg)
 
 
 def _read_charge_from_mop(path: Path) -> int:
@@ -1037,18 +1044,39 @@ def _load_qmmm_backend():
 def _qm_vacuum_energy_kcal(mopac_api, libmopac: str, atomic_numbers, xyz_A,
                            charge: int, model: int = DEFAULT_QM_MODEL,
                            tolerance: float = DEFAULT_QM_TOLERANCE):
-    """Return (PM7 heat of formation in kcal/mol, Mulliken charges of atoms)."""
+    """Return (PM7 heat of formation in kcal/mol, Mulliken charges of atoms).
+
+    If a GPU-built libmopac fails to initialise a QM/MM session (some GPU/MOZYME
+    edge cases), retry once on the CPU MOPAC path (MOPAC_NOGPU=1).  The QM region
+    here is a small ligand, so the CPU path is fast.
+    """
+    global _MOPAC_CPU_FALLBACK
     import numpy as np
-    session = mopac_api.QMSession(libmopac, list(atomic_numbers),
-                                  np.asarray(xyz_A, float), charge=int(charge),
-                                  model=int(model), tolerance=float(tolerance))
-    try:
-        heat, _gq, _gm = session.step(np.asarray(xyz_A, float),
-                                      np.zeros((0, 3)), np.zeros(0))
-        charges = [float(v) for v in np.asarray(session.qm_charges, float)]
-        return float(heat), charges
-    finally:
-        session.close()
+    last_exc = None
+    for attempt in range(2):
+        session = None
+        try:
+            session = mopac_api.QMSession(libmopac, list(atomic_numbers),
+                                          np.asarray(xyz_A, float), charge=int(charge),
+                                          model=int(model), tolerance=float(tolerance))
+            heat, _gq, _gm = session.step(np.asarray(xyz_A, float),
+                                          np.zeros((0, 3)), np.zeros(0))
+            charges = [float(v) for v in np.asarray(session.qm_charges, float)]
+            return float(heat), charges
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0 and _is_mopac_init_error(exc):
+                os.environ["MOPAC_NOGPU"] = "1"
+                _MOPAC_CPU_FALLBACK = True
+                continue
+            raise
+        finally:
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+    raise last_exc  # pragma: no cover
 
 
 def _qmmm_complex_energy_kcal(openmm_mopac, mm, unit, system, topology,
@@ -1056,8 +1084,10 @@ def _qmmm_complex_energy_kcal(openmm_mopac, mm, unit, system, topology,
                               libmopac: str, platform_obj, platform_props,
                               model: int = DEFAULT_QM_MODEL,
                               tolerance: float = DEFAULT_QM_TOLERANCE,
-                              cutoff_margin_A: float = 4.0) -> dict[str, Any]:
+                              cutoff_margin_A: float = 4.0,
+                              system_factory=None) -> dict[str, Any]:
     """Gas-phase QM/MM complex energy with all receptor MM point charges."""
+    global _MOPAC_CPU_FALLBACK
     import numpy as np
     pos_A = np.asarray(positions.value_in_unit(unit.angstrom), dtype=float)
     qm_idx = sorted(int(i) for i in qm_indices)
@@ -1071,12 +1101,36 @@ def _qmmm_complex_energy_kcal(openmm_mopac, mm, unit, system, topology,
         max_d = 0.0
     ron = max_d + float(cutoff_margin_A)
     roff = ron + 2.0
-    qmmm = openmm_mopac.add_qmmm(
-        system, topology, positions, qm_idx, qm_charge=int(qm_charge),
-        libmopac=libmopac, ron=ron, roff=roff, model=int(model),
-        tolerance=float(tolerance), pme=False, pme_gpu=False)
+    qmmm = None
+    sys_use = system
+    order = [system]
+    if system_factory is not None:
+        order.append(None)  # sentinel: build a fresh (unmodified) system on retry
+    last_exc = None
+    for attempt, candidate in enumerate(order):
+        if candidate is None:
+            sys_use = system_factory()
+        else:
+            sys_use = candidate
+        try:
+            qmmm = openmm_mopac.add_qmmm(
+                sys_use, topology, positions, qm_idx, qm_charge=int(qm_charge),
+                libmopac=libmopac, ron=ron, roff=roff, model=int(model),
+                tolerance=float(tolerance), pme=False, pme_gpu=False)
+            break
+        except Exception as exc:
+            last_exc = exc
+            qmmm = None
+            if _is_mopac_init_error(exc):
+                os.environ["MOPAC_NOGPU"] = "1"
+                _MOPAC_CPU_FALLBACK = True
+                if system_factory is not None:
+                    continue
+            raise
+    if qmmm is None:
+        raise last_exc  # pragma: no cover
     try:
-        context = mm.Context(system, mm.VerletIntegrator(0.001), platform_obj, platform_props)
+        context = mm.Context(sys_use, mm.VerletIntegrator(0.001), platform_obj, platform_props)
         context.setPositions(positions)
         state = context.getState(getEnergy=True)
         e_kj = state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
@@ -1450,11 +1504,17 @@ def compute_pose_qmmm_energy(
     qmmm_res = _qmmm_complex_energy_kcal(
         openmm_mopac, mm, unit, mm_system_final, full_top, full_pos_opt,
         lig_indices, ligand_info["formal_charge"], lib, plat_obj, plat_props,
-        model=qm_model, tolerance=qm_tolerance)
+        model=qm_model, tolerance=qm_tolerance,
+        system_factory=lambda: ff.createSystem(full_top, nonbondedMethod=app.NoCutoff,
+                                               constraints=None))
     e_int = float(qmmm_res["energy_kcal"] - e_lig_gas - e_prot_gas)
     if not math.isfinite(e_int):
         raise RuntimeError("energía de interacción QM/MM no finita")
 
+    if _MOPAC_CPU_FALLBACK:
+        warnings.append(
+            "MOPAC QM/MM GPU no pudo iniciar una sesión; se usó el respaldo CPU "
+            "de MOPAC (MOPAC_NOGPU=1) para el QM/MM de ligando pequeño.")
     components: dict[str, Any] = {
         "e_qmmm_complex_gas_kcal_mol": float(qmmm_res["energy_kcal"]),
         "e_ligand_qm_gas_kcal_mol": float(e_lig_gas),
@@ -1465,6 +1525,7 @@ def compute_pose_qmmm_energy(
             "n_mm_charges": qmmm_res["n_mm_charges"],
             "n_link_atoms": qmmm_res["n_link_atoms"],
             "ron_A": qmmm_res["ron_A"], "roff_A": qmmm_res["roff_A"],
+            "mopac_backend": "cpu-fallback" if _MOPAC_CPU_FALLBACK else "gpu-if-available",
         },
         "ligand_charges": {
             "model": ligand_charge_model,
