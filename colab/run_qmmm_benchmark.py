@@ -12,6 +12,12 @@ builds a minimal EDensityDock run directory from the GPU input bundle:
 and calls qmmm_energy.compute_pose_qmmm_energy (PM7 QM/MM + GBSA and/or PBSA).
 Per-case JSON is written to --results and survives Colab disconnects; existing
 successful cases are skipped unless --force is given.
+
+Each case runs in a reusable worker subprocess.  MOPAC's Fortran API sets a
+sticky global error flag/state that poisons any later QM/MM session in the same
+process; the worker is recycled after a MOPAC error (and every
+``--worker-max-cases`` cases), and the failed case is retried once with a fresh
+worker using the CPU MOPAC path (``MOPAC_NOGPU=1``) while OpenMM stays on CUDA.
 """
 from __future__ import annotations
 
@@ -19,6 +25,7 @@ import argparse
 import csv
 import gc
 import json
+import multiprocessing as mp
 import os
 import shutil
 import subprocess
@@ -125,6 +132,123 @@ def _write_json_atomic(path: Path, data: dict) -> None:
     tmp.replace(path)
 
 
+def _is_mopac_error_text(msg: str) -> bool:
+    msg = str(msg or "")
+    keys = (
+        "mozyme_qmmm", "no QM/MM session", "ERROR DETECTED IN SUBROUTINE CHECK",
+        "already allocated variable", "SCF did not converge",
+        "MOPAC", "worker process terminated unexpectedly",
+    )
+    return any(k in msg for k in keys)
+
+
+def _worker_main(conn):
+    """Worker subprocess: one persistent Python process with clean MOPAC state."""
+    import qmmm_energy as qe
+    try:
+        while True:
+            try:
+                task = conn.recv()
+            except (EOFError, OSError):
+                break
+            if task is None:
+                break
+            run_dir, kwargs = task
+            try:
+                res = qe.compute_pose_qmmm_energy(str(run_dir), pose_rank=1, **kwargs)
+                conn.send({"ok": True, "result": res})
+            except Exception as exc:
+                try:
+                    conn.send({
+                        "ok": False, "type": type(exc).__name__, "error": str(exc),
+                        "traceback": traceback.format_exc()[-3000:],
+                    })
+                except (BrokenPipeError, OSError):
+                    break
+    except Exception:
+        pass
+
+
+class _Worker:
+    def __init__(self, max_cases: int = 40):
+        self.ctx = mp.get_context("spawn")
+        self.max_cases = int(max_cases)
+        self.proc = None
+        self.conn = None
+        self.n_done = 0
+        self.n_started = 0
+
+    def start(self):
+        parent, child = self.ctx.Pipe()
+        self.proc = self.ctx.Process(target=_worker_main, args=(child,), daemon=True)
+        self.proc.start()
+        child.close()
+        self.conn = parent
+        self.n_done = 0
+        self.n_started += 1
+        if self.n_started > 1:
+            print(f"  [worker #{self.n_started}] reiniciado (estado MOPAC limpio)",
+                  flush=True)
+
+    def stop(self):
+        if self.conn is not None:
+            try:
+                self.conn.send(None)
+            except Exception:
+                pass
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+        if self.proc is not None:
+            self.proc.join(timeout=5)
+            if self.proc.is_alive():
+                try:
+                    self.proc.terminate()
+                except Exception:
+                    pass
+                self.proc.join(timeout=3)
+            self.proc = None
+        self.n_done = 0
+
+    def _alive(self) -> bool:
+        return self.proc is not None and self.proc.is_alive()
+
+    def run(self, run_dir: Path, kwargs: dict) -> dict:
+        if not self._alive() or self.n_done >= self.max_cases:
+            self.stop()
+            self.start()
+        if self.conn is None:
+            return {"ok": False, "error": "worker no disponible"}
+        try:
+            self.conn.send((str(run_dir), kwargs))
+        except Exception as exc:
+            self.stop()
+            return {"ok": False, "worker_died": True,
+                    "error": f"worker process terminated unexpectedly: {exc}"}
+        while True:
+            try:
+                ready = self.conn.poll(1.0)
+            except (EOFError, OSError):
+                ready = False
+            if ready:
+                try:
+                    msg = self.conn.recv()
+                except (EOFError, OSError):
+                    msg = {"ok": False, "worker_died": True,
+                           "error": "worker process terminated unexpectedly (pipe closed)"}
+                self.n_done += 1
+                if not msg.get("ok") and _is_mopac_error_text(msg.get("error", "")):
+                    self.stop()
+                return msg
+            if not self._alive():
+                code = self.proc.exitcode if self.proc is not None else None
+                self.stop()
+                return {"ok": False, "worker_died": True,
+                        "error": f"worker process terminated unexpectedly (exit {code})"}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -148,6 +272,7 @@ def main(argv=None) -> int:
     ap.add_argument("--pb-max-iter", type=int, default=1200)
     ap.add_argument("--ionic-strength", type=float, default=0.0)
     ap.add_argument("--ph", type=float, default=7.0)
+    ap.add_argument("--worker-max-cases", type=int, default=40)
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args(argv)
@@ -185,86 +310,115 @@ def main(argv=None) -> int:
                f"pb={args.pb_spacing};pbmax={args.pb_max_iter};ions={args.ionic_strength};"
                f"ph={args.ph};lig={args.ligand_mode};ligff={args.ligand_forcefield};"
                f"ligq={args.ligand_charge_model}")
+    compute_kwargs = dict(
+        mode=args.mode, platform=args.platform, require_gpu=args.require_gpu,
+        ph=args.ph, ligand_forcefield=args.ligand_forcefield,
+        ligand_charge_model=args.ligand_charge_model,
+        minimize=(args.min_iter > 0), minimize_max_iterations=args.min_iter,
+        minimize_restraint_k=args.min_restraint,
+        ionic_strength_M=args.ionic_strength,
+        pb_spacing_A=args.pb_spacing, pb_margin_A=args.pb_margin,
+        pb_max_iter=args.pb_max_iter, progress=None,
+        use_cache=False, save_structures=False,
+    )
+    worker = _Worker(max_cases=args.worker_max_cases)
     n_ok = n_skip = n_fail = 0
-    for idx, pdb in enumerate(cases, 1):
-        out_json = results / f"{pdb}.json"
-        if out_json.is_file() and not args.force:
+    try:
+        for idx, pdb in enumerate(cases, 1):
+            out_json = results / f"{pdb}.json"
+            if out_json.is_file() and not args.force:
+                try:
+                    old = json.loads(out_json.read_text(encoding="utf-8"))
+                    same_tag = (old.get("runner_tag") == run_tag
+                                or (old.get("runner_tag") is None
+                                    and old.get("runner_mode") == args.mode
+                                    and old.get("protocol") == args.mode))
+                    if old.get("status") == "ok" and same_tag:
+                        print(f"[{idx}/{len(cases)}] {pdb}: ya existe -> skip", flush=True)
+                        n_skip += 1
+                        continue
+                    if old.get("status") == "ligand_prep_failed" and not args.force:
+                        print(f"[{idx}/{len(cases)}] {pdb}: ligand_prep_failed -> skip",
+                              flush=True)
+                        n_skip += 1
+                        continue
+                except Exception:
+                    pass
+            t0 = time.time()
+            print(f"[{idx}/{len(cases)}] {pdb}: preparando...", flush=True)
             try:
-                old = json.loads(out_json.read_text(encoding="utf-8"))
-                same_tag = (old.get("runner_tag") == run_tag
-                            or (old.get("runner_tag") is None
-                                and old.get("runner_mode") == args.mode
-                                and old.get("protocol") == args.mode))
-                if old.get("status") == "ok" and same_tag:
-                    print(f"[{idx}/{len(cases)}] {pdb}: ya existe -> skip", flush=True)
-                    n_skip += 1
-                    continue
-                if old.get("status") == "ligand_prep_failed" and not args.force:
-                    print(f"[{idx}/{len(cases)}] {pdb}: ligand_prep_failed -> skip", flush=True)
-                    n_skip += 1
-                    continue
-            except Exception:
-                pass
-        t0 = time.time()
-        print(f"[{idx}/{len(cases)}] {pdb}: preparando...", flush=True)
-        try:
-            run_dir = prepare_case_dir(inputs, pdb, work_root, args.ligand_mode, obabel)
-            print(f"    [{pdb}] preparado; ejecutando QM/MM-{args.mode.upper()}...", flush=True)
-
-            def prog(msg: str, _pdb=pdb) -> None:
-                print(f"    [{_pdb}] {msg}", flush=True)
-
-            res = qmmm_energy.compute_pose_qmmm_energy(
-                str(run_dir), pose_rank=1, mode=args.mode,
-                platform=args.platform, require_gpu=args.require_gpu,
-                ph=args.ph, ligand_forcefield=args.ligand_forcefield,
-                ligand_charge_model=args.ligand_charge_model,
-                minimize=(args.min_iter > 0),
-                minimize_max_iterations=args.min_iter,
-                minimize_restraint_k=args.min_restraint,
-                ionic_strength_M=args.ionic_strength,
-                pb_spacing_A=args.pb_spacing, pb_margin_A=args.pb_margin,
-                pb_max_iter=args.pb_max_iter,
-                progress=prog if args.verbose else None,
-                use_cache=False, save_structures=False)
-            res["pdb"] = pdb
-            res["status"] = "ok"
-            res["runner_mode"] = args.mode
-            res["protocol"] = args.mode
-            res["runner_tag"] = run_tag
-            res["elapsed_s"] = round(time.time() - t0, 2)
-            row = manifest.get(pdb, {})
-            for k in ("expt_pK", "expt_delta_g_kcal_mol", "heavy_atoms",
-                      "charge_ph74", "covalent_like", "edock_robust_score"):
-                if k in row and row[k] != "":
-                    res.setdefault(k, row[k])
-            _write_json_atomic(out_json, res)
-            s = res.get("summary", {})
-            print(f"  [{idx}/{len(cases)}] {pdb}: ok {res.get('elapsed_s')}s "
-                  f"dE_int={s.get('delta_e_interaction_gas_kcal_mol')} "
-                  f"dG_GB = {s.get('delta_g_qmmm_gbsa_kcal_mol')} "
-                  f"dG_PB = {s.get('delta_g_qmmm_pbsa_kcal_mol')} "
-                  f"ff={res.get('ligand_forcefield')}", flush=True)
-            n_ok += 1
-            gc.collect()
-        except LigandPrepError as exc:
-            rec = {"pdb": pdb, "status": "ligand_prep_failed",
-                   "runner_mode": args.mode, "protocol": args.mode,
-                   "runner_tag": run_tag,
-                   "error": str(exc), "elapsed_s": round(time.time() - t0, 2)}
-            _write_json_atomic(out_json, rec)
-            print(f"  [{idx}/{len(cases)}] {pdb}: ligand_prep_failed ({exc})", flush=True)
-            n_fail += 1
-        except Exception as exc:
-            rec = {"pdb": pdb, "status": "error", "runner_mode": args.mode,
-                   "protocol": args.mode, "runner_tag": run_tag, "error": str(exc),
-                   "traceback": traceback.format_exc()[-2000:],
-                   "elapsed_s": round(time.time() - t0, 2)}
-            _write_json_atomic(out_json, rec)
-            print(f"  [{idx}/{len(cases)}] {pdb}: ERROR {type(exc).__name__}: {exc}",
-                  flush=True)
-            n_fail += 1
-            gc.collect()
+                run_dir = prepare_case_dir(inputs, pdb, work_root, args.ligand_mode, obabel)
+                print(f"    [{pdb}] preparado; ejecutando QM/MM-{args.mode.upper()}...",
+                      flush=True)
+                tried_cpu_retry = False
+                while True:
+                    msg = worker.run(run_dir, dict(compute_kwargs))
+                    if msg.get("ok"):
+                        res = msg["result"]
+                        res["pdb"] = pdb
+                        res["status"] = "ok"
+                        res["runner_mode"] = args.mode
+                        res["protocol"] = args.mode
+                        res["runner_tag"] = run_tag
+                        res["elapsed_s"] = round(time.time() - t0, 2)
+                        row = manifest.get(pdb, {})
+                        for k in ("expt_pK", "expt_delta_g_kcal_mol", "heavy_atoms",
+                                  "charge_ph74", "covalent_like", "edock_robust_score"):
+                            if k in row and row[k] != "":
+                                res.setdefault(k, row[k])
+                        _write_json_atomic(out_json, res)
+                        s = res.get("summary", {})
+                        print(f"  [{idx}/{len(cases)}] {pdb}: ok {res.get('elapsed_s')}s "
+                              f"dE_int={s.get('delta_e_interaction_gas_kcal_mol')} "
+                              f"dG_GB = {s.get('delta_g_qmmm_gbsa_kcal_mol')} "
+                              f"dG_PB = {s.get('delta_g_qmmm_pbsa_kcal_mol')} "
+                              f"ff={res.get('ligand_forcefield')}", flush=True)
+                        n_ok += 1
+                        gc.collect()
+                        break
+                    err = msg.get("error", "error desconocido")
+                    mopac_err = _is_mopac_error_text(err) or msg.get("worker_died")
+                    cpu_active = (os.environ.get("MOPAC_NOGPU", "").strip().lower()
+                                  in ("1", "true", "yes", "on"))
+                    if mopac_err and not tried_cpu_retry and not cpu_active:
+                        tried_cpu_retry = True
+                        os.environ["MOPAC_NOGPU"] = "1"
+                        print(f"  [{idx}/{len(cases)}] {pdb}: fallo MOPAC/worker "
+                              f"({str(err)[:140]}); reintentando en worker nuevo con "
+                              f"MOPAC CPU (OpenMM sigue en GPU)...", flush=True)
+                        worker.stop()
+                        continue
+                    rec = {"pdb": pdb, "status": "error", "runner_mode": args.mode,
+                           "protocol": args.mode, "runner_tag": run_tag,
+                           "error": str(err), "type": msg.get("type", ""),
+                           "traceback": msg.get("traceback", "")[-2000:],
+                           "elapsed_s": round(time.time() - t0, 2)}
+                    _write_json_atomic(out_json, rec)
+                    print(f"  [{idx}/{len(cases)}] {pdb}: ERROR {msg.get('type', '')}: "
+                          f"{str(err)[:500]}", flush=True)
+                    n_fail += 1
+                    gc.collect()
+                    break
+            except LigandPrepError as exc:
+                rec = {"pdb": pdb, "status": "ligand_prep_failed",
+                       "runner_mode": args.mode, "protocol": args.mode,
+                       "runner_tag": run_tag,
+                       "error": str(exc), "elapsed_s": round(time.time() - t0, 2)}
+                _write_json_atomic(out_json, rec)
+                print(f"  [{idx}/{len(cases)}] {pdb}: ligand_prep_failed ({exc})", flush=True)
+                n_fail += 1
+            except Exception as exc:
+                rec = {"pdb": pdb, "status": "error", "runner_mode": args.mode,
+                       "protocol": args.mode, "runner_tag": run_tag, "error": str(exc),
+                       "traceback": traceback.format_exc()[-2000:],
+                       "elapsed_s": round(time.time() - t0, 2)}
+                _write_json_atomic(out_json, rec)
+                print(f"  [{idx}/{len(cases)}] {pdb}: ERROR {type(exc).__name__}: {exc}",
+                      flush=True)
+                n_fail += 1
+                gc.collect()
+    finally:
+        worker.stop()
 
     # Summary CSV from all per-case JSONs in results/
     rows = []
@@ -313,7 +467,8 @@ def main(argv=None) -> int:
             w.writeheader()
             for r in rows:
                 w.writerow(r)
-    print(f"terminado: ok={n_ok} skip={n_skip} fail={n_fail} total_results={len(rows)}", flush=True)
+    print(f"terminado: ok={n_ok} skip={n_skip} fail={n_fail} total_results={len(rows)}",
+          flush=True)
     print("resumen:", results / "qmmm_summary.csv", flush=True)
     return 0
 
